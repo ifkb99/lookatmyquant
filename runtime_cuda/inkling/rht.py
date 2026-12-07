@@ -245,6 +245,20 @@ def _factors(n: int, device):
     return _FACT[key]
 
 
+_ROT_OK: dict[int, bool] = {}
+
+
+def _cuda_c_rotation_ok(n: int, x2: torch.Tensor, signs: torch.Tensor) -> bool:
+    """The sizes and layouts the CUDA C rotation handles: the Inkling sizes (a = 16..256 with a | 256) and 16-byte
+    aligned rows. Others (Qwen4's a < 16 sizes, unaligned slices) take the Triton / FWHT paths below."""
+    if n not in _ROT_OK:
+        A, B = hadamard_factors_np(n)
+        a, b = A.shape[0], B.shape[0]
+        _ROT_OK[n] = a >= 16 and a & (a - 1) == 0 and 256 % a == 0 and a * b == n and n % 4 == 0
+    return (_ROT_OK[n] and x2.is_cuda and x2.data_ptr() % 16 == 0 and x2.stride(0) % 4 == 0
+            and signs.data_ptr() % 16 == 0 and signs.stride(0) % 4 == 0)
+
+
 def rht(x: torch.Tensor, signs: torch.Tensor, out: bool) -> torch.Tensor:
     """x `[S, T, n]` (or `[T, n]`), signs `[S, n]` (or `[n]`): `x[s] @ R_in(signs[s]).T` (out=False) or
     `x[s] @ R_out(signs[s])` (out=True). Returns float32 of x's shape."""
@@ -261,7 +275,7 @@ def rht(x: torch.Tensor, signs: torch.Tensor, out: bool) -> torch.Tensor:
     if signs.dtype != torch.float32 or signs.stride(-1) != 1:
         signs = signs.float().contiguous()
     t_div = T if signs.shape[0] > 1 else S * T
-    if S * T <= CUDA_C_MAX_ROWS:  # the CUDA C rotation (rot_cuda.py) when NVRTC is on
+    if S * T <= CUDA_C_MAX_ROWS and _cuda_c_rotation_ok(n, x2, signs):  # the CUDA C rotation (rot_cuda.py)
         from . import nvrtc
 
         if nvrtc.enabled():

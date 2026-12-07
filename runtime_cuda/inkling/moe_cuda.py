@@ -23,6 +23,8 @@ THREADS = 256
 def _spec(fmt: str, lut: torch.Tensor):
     """(k, g, logK, hash, CH, NW, table): the plain table (one lookup per group), viewed as one word per entry."""
     k, g, K, hm = FMT_PARAMS[fmt]
+    # the kernels read the table as float16 entries; other layouts (Qwen4's float32 tables) take the Triton path
+    assert lut.dtype == torch.float16 and lut.numel() == K * g, (fmt, lut.dtype, tuple(lut.shape))
     CH = {1: 32, 2: 16, 3: 32, 4: 8}[k]
     span = CH * k - k * g + 12  # bits a chunk reads
     nw = (span + 31) // 32

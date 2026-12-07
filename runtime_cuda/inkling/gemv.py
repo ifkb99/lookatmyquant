@@ -673,7 +673,10 @@ class MoESideGEMV:
         from . import moe_cuda
 
         if moe_cuda.enabled():
-            self.cuda_c = moe_cuda.MoESideCUDA(slabs, self.slab_of, self.loc_of, m, n, nvfp4=nvfp4, groups=groups)
+            try:
+                self.cuda_c = moe_cuda.MoESideCUDA(slabs, self.slab_of, self.loc_of, m, n, nvfp4=nvfp4, groups=groups)
+            except (AssertionError, KeyError):  # a format or shape the CUDA C kernel lacks (e.g. Qwen4's lm4): Triton
+                self.cuda_c = None
 
     def __call__(self, x: torch.Tensor, eids: torch.Tensor, x_div: int, out: torch.Tensor | None = None,
                  x_raw: torch.Tensor | None = None) -> torch.Tensor:
@@ -866,7 +869,10 @@ class DenseStageGEMV:
         if enabled():
             from .dense_cuda import DenseStageCUDA
 
-            self.cuda_c = DenseStageCUDA(mats, n, x_rows)
+            try:
+                self.cuda_c = DenseStageCUDA(mats, n, x_rows)
+            except (AssertionError, KeyError):  # a format or shape the CUDA C kernel lacks: Triton
+                self.cuda_c = None
 
     def _run_chunk(self, x: torch.Tensor, T_act: int, y_out: torch.Tensor) -> None:
         sk = self.split_k
