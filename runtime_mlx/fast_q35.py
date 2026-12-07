@@ -23,6 +23,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -433,19 +434,37 @@ class Stage:
         self.product = Product(n, groups, off, kind)
         self.readers = len(mats)
         self.block = None      # block_q35.BlockStage, once a Block is built on the model: 8 or 16 vectors in one pass
+        self.correction = None
+        self._lora_pair = None
         self._x = self._y = None
         self._left = 0
 
     def single(self, x, x1=None):
         """One vector (n,): every matrix's output, side by side. With x1, the input is silu(x) · x1."""
-        return self.product(self.rot1(x, x1))
+        y = self.product(self.rot1(x, x1))
+        active = self._lora_pair
+        if active is not None:
+            return _apply_lora_active(active, x, y, x1)
+        return y
 
     def prefill_f16(self, x, x1=None):
         """Multi-token projection returning float16 (T, M), avoiding giant float32 intermediates on prefill."""
         T = x.size // self.n
         xf = x.reshape(T, self.n)
         x1f = None if x1 is None else x1.reshape(T, self.n)
-        return self.rot1(xf, x1f, dtype=mx.float16) @ self.product.dense(mx.float16).T
+        y = self.rot1(xf, x1f, dtype=mx.float16) @ self.product.dense(mx.float16).T
+        active = self._lora_pair
+        if active is not None:
+            return _apply_lora_active(active, xf, y, x1f).astype(mx.float16)
+        return y
+
+    def correct(self, x, y, x1=None):
+        active = self._lora_pair
+        if active is not None:
+            return _apply_lora_active(active, x, y, x1)
+        if self.correction is not None and self.correction.enabled:
+            return self.correction.apply(self, x, y, x1)
+        return y
 
     def part(self, y, attr):
         lo, hi = self.slices[attr]
@@ -459,11 +478,11 @@ class Stage:
             T = math.prod(lead)
             xf = x.reshape(T, self.n).astype(mx.float32)
             if T == 1:
-                y = self.product(self.rot1(xf))
+                y = self.correct(xf, self.product(self.rot1(xf)))
             elif self.block is not None and T in (8, 16):
                 y = self.block(xf, T)
             else:
-                y = (self.rot1(xf, dtype=mx.float16) @ self.product.dense(mx.float16).T).astype(mx.float32)
+                y = self.correct(xf, (self.rot1(xf, dtype=mx.float16) @ self.product.dense(mx.float16).T).astype(mx.float32))
             self._x, self._y, self._left = x, y.reshape(*lead, -1), self.readers
         y = self._y
         self._left -= 1
@@ -582,6 +601,30 @@ class FastTable(nn.Module):
             xi = self.rot._f(x, self.signs[i], self.rot.P_fwd).astype(mx.float16)
             outs.append(xi @ W[lo:hi].T)
         return mx.concatenate(outs, axis=-1)[:, self.inverse].astype(mx.float32).reshape(*lead, self.V)
+
+    def chunked_log_probs(self, h, targets, *, W_dense=None, chunk: int = 64) -> mx.array:
+        """Exact per-token log-probabilities for target ids without allocating a `[T, V]` logit tensor."""
+        T = int(targets.size)
+        if T == 0:
+            return mx.zeros((0,), dtype=mx.float32)
+        x_all = h.reshape(T, self.n).astype(mx.float32)
+        W = W_dense if W_dense is not None else self.product.dense(mx.float16, self.by_bucket)
+        mapped = self.inverse[targets.reshape(T).astype(mx.int32)]
+        pieces = []
+        for c0 in range(0, T, chunk):
+            c1 = min(T, c0 + chunk)
+            xc = x_all[c0:c1]
+            outs = []
+            for i in range(self.nb):
+                lo, hi = int(self.bounds[i]), int(self.bounds[i + 1])
+                xi = self.rot._f(xc, self.signs[i], self.rot.P_fwd).astype(mx.float16)
+                outs.append(xi @ W[lo:hi].T)
+            logits_raw = mx.concatenate(outs, axis=-1).astype(mx.float32)
+            lse = mx.logsumexp(logits_raw, axis=-1)
+            mt = mapped[c0:c1]
+            tgt_l = mx.take_along_axis(logits_raw, mt[:, None], axis=-1)[:, 0]
+            pieces.append(tgt_l - lse)
+        return mx.concatenate(pieces, axis=0)
 
 
 # ----------------------------------------------------------------------------- the steps between products, one token
@@ -951,7 +994,7 @@ def _set(root, path, module):
     setattr(root, parts[-1], module)
 
 
-def load(path, kind=None, verify=True, fuse=None):
+def load(path, kind=None, verify=True, fuse=None, kv_mode=None):
     """The packed file as an mlx_lm model whose coded matrices run through this module, and its tokenizer.
     fuse=False keeps mlx_lm's own steps between the products (the check that the fused steps equal them)."""
     from compiler_artifact import read_artifact
@@ -984,6 +1027,7 @@ def load(path, kind=None, verify=True, fuse=None):
         n = mats[0][1][1]
         assert all(shape[1] == n for _, shape, _ in mats)
         stage = Stage(n, signs, [(attr, shape[0], gs) for attr, shape, gs in mats], kind)
+        stage.names = {attr: f"{owner}.{attr}" for attr, _, _ in mats}
         for attr, _, _ in mats:
             _set(model, f"{owner}.{attr}", StageLinear(stage, attr))
             stage_of[f"{owner}.{attr}"] = stage
@@ -1003,6 +1047,527 @@ def load(path, kind=None, verify=True, fuse=None):
             for a, b in zip(fast, fast[1:]):
                 a._next[0] = b
             tm.layers = fast
+    resolved_kv = (os.environ.get("LAMQ_Q35_KV", "fp16") if kv_mode is None else kv_mode).strip()
+    if resolved_kv.lower() not in ("fp16", "none", ""):
+        sink_tokens = int(os.environ.get("LAMQ_Q35_KV_SINK", "4"))
+        try:
+            from .kv_q35 import install_kv_quant
+        except ImportError:
+            from kv_q35 import install_kv_quant
+        install_kv_quant(model, resolved_kv, sink_tokens=sink_tokens)
     model.eval()
     mx.eval(model.parameters())
     return model, load_tokenizer(path)
+
+
+# ----------------------------------------------------------------------------- Q8/FP16 LoRA hot-swap & linear stacking
+
+def _layer_suffix(name: str) -> str:
+    """Normalize `model.language_model.layers.12.mlp.down_proj` -> `layers.12.mlp.down_proj`."""
+    idx = name.find("layers.")
+    return (name[idx:] if idx >= 0 else name).removesuffix(".weight")
+
+
+def _load_peft_lora_weights(path: Path) -> dict[str, tuple[np.ndarray, np.ndarray, float]]:
+    """Load standard PEFT LoRA safetensors directory or file into `{mod_name: (A, B, scale)}`."""
+    if path.is_dir():
+        st_path = path / "adapter_model.safetensors"
+        cfg_path = path / "adapter_config.json"
+    else:
+        st_path = path
+        cfg_path = path.parent / "adapter_config.json"
+    if not st_path.exists():
+        raise FileNotFoundError(f"Missing LoRA safetensors file: {st_path}")
+    scale = 1.0
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text())
+        r = float(cfg.get("r", 16))
+        alpha = float(cfg.get("lora_alpha", 2.0 * r))
+        scale = alpha / math.sqrt(r) if cfg.get("use_rslora") else alpha / r
+    raw = mx.load(str(st_path))
+    parsed: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
+    for k, val in raw.items():
+        if k.endswith(".lora_A.weight"):
+            base = k[: -len(".lora_A.weight")]
+            kb = f"{base}.lora_B.weight"
+            if kb in raw:
+                a_np = np.asarray(val.astype(mx.float32))
+                b_np = np.asarray(raw[kb].astype(mx.float32))
+                parsed[base] = (a_np, b_np, scale)
+    return parsed
+
+
+def _lora_add_plain_1_impl(x: mx.array, a_t: mx.array, b_t: mx.array, alpha: mx.array, y: mx.array) -> mx.array:
+    return y + (((x.astype(a_t.dtype) @ a_t) @ b_t) * alpha).astype(y.dtype)
+
+
+def _lora_add_plain_unit_impl(x: mx.array, a_t: mx.array, b_t: mx.array, y: mx.array) -> mx.array:
+    return y + ((x.astype(a_t.dtype) @ a_t) @ b_t).astype(y.dtype)
+
+
+def _lora_add_gated_1_impl(x: mx.array, x1: mx.array, a_t: mx.array, b_t: mx.array, alpha: mx.array, y: mx.array) -> mx.array:
+    x_eff = ((x * mx.sigmoid(x)) * x1).astype(a_t.dtype)
+    return y + (((x_eff @ a_t) @ b_t) * alpha).astype(y.dtype)
+
+
+def _lora_add_gated_unit_impl(x: mx.array, x1: mx.array, a_t: mx.array, b_t: mx.array, y: mx.array) -> mx.array:
+    x_eff = ((x * mx.sigmoid(x)) * x1).astype(a_t.dtype)
+    return y + ((x_eff @ a_t) @ b_t).astype(y.dtype)
+
+
+def _lora_add_plain_q8_1_impl(
+    x: mx.array, aq: mx.array, asc: mx.array, abi: mx.array,
+    bq: mx.array, bsc: mx.array, bbi: mx.array, alpha: mx.array, y: mx.array,
+) -> mx.array:
+    h = mx.quantized_matmul(x, aq, asc, abi, transpose=True, group_size=64, bits=8)
+    d = mx.quantized_matmul(h, bq, bsc, bbi, transpose=True, group_size=32, bits=8)
+    return y + d * alpha
+
+
+def _lora_add_plain_q8_unit_impl(
+    x: mx.array, aq: mx.array, asc: mx.array, abi: mx.array,
+    bq: mx.array, bsc: mx.array, bbi: mx.array, y: mx.array,
+) -> mx.array:
+    h = mx.quantized_matmul(x, aq, asc, abi, transpose=True, group_size=64, bits=8)
+    d = mx.quantized_matmul(h, bq, bsc, bbi, transpose=True, group_size=32, bits=8)
+    return y + d
+
+
+def _lora_add_gated_q8_1_impl(
+    x: mx.array, x1: mx.array, aq: mx.array, asc: mx.array, abi: mx.array,
+    bq: mx.array, bsc: mx.array, bbi: mx.array, alpha: mx.array, y: mx.array,
+) -> mx.array:
+    xf = (x * mx.sigmoid(x)) * x1
+    h = mx.quantized_matmul(xf, aq, asc, abi, transpose=True, group_size=64, bits=8)
+    d = mx.quantized_matmul(h, bq, bsc, bbi, transpose=True, group_size=32, bits=8)
+    return y + d * alpha
+
+
+def _lora_add_gated_q8_unit_impl(
+    x: mx.array, x1: mx.array, aq: mx.array, asc: mx.array, abi: mx.array,
+    bq: mx.array, bsc: mx.array, bbi: mx.array, y: mx.array,
+) -> mx.array:
+    xf = (x * mx.sigmoid(x)) * x1
+    h = mx.quantized_matmul(xf, aq, asc, abi, transpose=True, group_size=64, bits=8)
+    d = mx.quantized_matmul(h, bq, bsc, bbi, transpose=True, group_size=32, bits=8)
+    return y + d
+
+
+_lora_add_plain_1 = mx.compile(_lora_add_plain_1_impl, shapeless=True)
+_lora_add_plain_unit = mx.compile(_lora_add_plain_unit_impl, shapeless=True)
+_lora_add_gated_1 = mx.compile(_lora_add_gated_1_impl, shapeless=True)
+_lora_add_gated_unit = mx.compile(_lora_add_gated_unit_impl, shapeless=True)
+_lora_add_plain_q8_1 = mx.compile(_lora_add_plain_q8_1_impl, shapeless=True)
+_lora_add_plain_q8_unit = mx.compile(_lora_add_plain_q8_unit_impl, shapeless=True)
+_lora_add_gated_q8_1 = mx.compile(_lora_add_gated_q8_1_impl, shapeless=True)
+_lora_add_gated_q8_unit = mx.compile(_lora_add_gated_q8_unit_impl, shapeless=True)
+
+_ONE_F32 = mx.array([1.0], dtype=mx.float32)
+
+_LORA_A_Q8_SRC = """
+    // 1 threadgroup (256 threads = 8 simdgroups) per (rank r, token t): group-64 Q8 A matvec
+    const uint r = threadgroup_position_in_grid.x;
+    const uint t = threadgroup_position_in_grid.y;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const device uchar4* row = (const device uchar4*)(aq + (ulong)r * K);
+    const device float4* xv = (const device float4*)(x + (ulong)t * K);
+    const uint ng = K >> 6;
+    const ulong g_base = (ulong)r * ng;
+    float acc = 0.0f;
+    const uint k4 = K >> 2;
+    GATED_LOOP
+    acc = simd_sum(acc);
+    threadgroup float partials[8];
+    if (lane == 0u) partials[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        h[(ulong)t * R + r] = partials[0] + partials[1] + partials[2] + partials[3]
+                            + partials[4] + partials[5] + partials[6] + partials[7];
+    }
+"""
+
+_LORA_A_PLAIN_LOOP = """
+    for (uint j = tid; j < k4; j += 256u) {
+        const uint g = j >> 4;
+        acc += dot(xv[j], float4(row[j]) * asc[g_base + g] + abi[g_base + g]);
+    }
+"""
+
+_LORA_A_GATED_LOOP = """
+    const device float4* x1v = (const device float4*)(x1 + (ulong)t * K);
+    for (uint j = tid; j < k4; j += 256u) {
+        const uint g = j >> 4;
+        float4 u = xv[j];
+        float4 gf = (u / (1.0f + metal::precise::exp(-u))) * x1v[j];
+        acc += dot(gf, float4(row[j]) * asc[g_base + g] + abi[g_base + g]);
+    }
+"""
+
+_LORA_B_ADD_Q8_SRC = """
+    // Coalesced block-diagonal Q8 B matmul + residual add
+    const uint m = thread_position_in_grid.x;
+    const uint t = threadgroup_position_in_grid.y;
+    const uint tid = thread_index_in_threadgroup;
+    threadgroup float hs[512];
+    const ulong h_base = (ulong)t * R_TOT;
+    for (uint i = tid; i < R_TOT; i += 256u) hs[i] = h[h_base + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (m >= M) return;
+    const ulong y_idx = (ulong)t * M + m;
+    int r0 = -1;
+    uint r4 = 0u;
+    for (uint s = 0u; s < 4u; s++) {
+        const uint lo = (uint)meta[4u * s + 0u];
+        const uint hi = (uint)meta[4u * s + 1u];
+        if (m >= lo && m < hi) {
+            r0 = meta[4u * s + 2u];
+            r4 = (uint)meta[4u * s + 3u] >> 2;
+            break;
+        }
+    }
+    if (r0 < 0) {
+        out[y_idx] = y[y_idx];
+        return;
+    }
+    const float sc = bsc[m], bi = bbi[m];
+    const device uchar4* b4 = (const device uchar4*)bq;
+    float acc = 0.0f;
+    for (uint j = 0; j < r4; j++) {
+        const uint idx = (uint)r0 + (j << 2);
+        float4 hv = float4(hs[idx], hs[idx + 1u], hs[idx + 2u], hs[idx + 3u]);
+        acc += dot(hv, float4(b4[(ulong)j * M + m]) * sc + bi);
+    }
+    out[y_idx] = y[y_idx] + alpha[0] * acc;
+"""
+
+_lora_a_q8_plain = mx.fast.metal_kernel(
+    name="lamq_lora_a_q8_plain",
+    input_names=["x", "aq", "asc", "abi"],
+    output_names=["h"],
+    source=_LORA_A_Q8_SRC.replace("GATED_LOOP", _LORA_A_PLAIN_LOOP),
+)
+_lora_a_q8_gated = mx.fast.metal_kernel(
+    name="lamq_lora_a_q8_gated",
+    input_names=["x", "x1", "aq", "asc", "abi"],
+    output_names=["h"],
+    source=_LORA_A_Q8_SRC.replace("GATED_LOOP", _LORA_A_GATED_LOOP),
+)
+_lora_b_add_q8 = mx.fast.metal_kernel(
+    name="lamq_lora_b_add_q8",
+    input_names=["h", "bq", "bsc", "bbi", "meta", "y", "alpha"],
+    output_names=["out"],
+    source=_LORA_B_ADD_Q8_SRC,
+)
+
+
+def _quantize_groups_u8_np(arr: np.ndarray, group_size: int = 64) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    arr32 = np.asarray(arr, dtype=np.float32)
+    r, k = arr32.shape
+    g = arr32.reshape(r, k // group_size, group_size)
+    lo = g.min(axis=-1)
+    hi = g.max(axis=-1)
+    sc = np.maximum((hi - lo) / 255.0, 1e-12).astype(np.float32)
+    bi = lo.astype(np.float32)
+    q = np.clip(np.rint((g - bi[:, :, None]) / sc[:, :, None]), 0.0, 255.0).astype(np.uint8).reshape(r, k)
+    return q, sc, bi
+
+
+def _quantize_rows_u8_np(arr: np.ndarray, active_cols: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    arr32 = np.asarray(arr, dtype=np.float32)
+    ref = arr32[:, :active_cols] if active_cols is not None else arr32
+    lo = ref.min(axis=-1)
+    hi = ref.max(axis=-1)
+    sc = np.maximum((hi - lo) / 255.0, 1e-12).astype(np.float32)
+    bi = lo.astype(np.float32)
+    q = np.clip(np.rint((arr32 - bi[:, None]) / sc[:, None]), 0.0, 255.0).astype(np.uint8)
+    return q, sc, bi
+
+
+def _apply_one_q8_metal(
+    comp: tuple, alpha: mx.array | None, x: mx.array, y: mx.array, x1: mx.array | None
+) -> mx.array:
+    _, in_dim, size, r_tot, aq, asc, abi, bq, bsc, bbi, meta = comp
+    T = x.size // in_dim
+    xf = (x if x.dtype == mx.float32 else x.astype(mx.float32)).reshape(-1)
+    yf = (y if y.dtype == mx.float32 else y.astype(mx.float32)).reshape(-1)
+    x1f = None if x1 is None else (x1 if x1.dtype == mx.float32 else x1.astype(mx.float32)).reshape(-1)
+    a_arr = _ONE_F32 if alpha is None else alpha
+    if T <= 16384:
+        if x1f is None:
+            h = _lora_a_q8_plain(
+                inputs=[xf, aq, asc, abi],
+                template=[("K", in_dim), ("R", r_tot)],
+                grid=(r_tot * 256, T, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(T * r_tot,)],
+                output_dtypes=[mx.float32],
+            )[0]
+        else:
+            h = _lora_a_q8_gated(
+                inputs=[xf, x1f, aq, asc, abi],
+                template=[("K", in_dim), ("R", r_tot)],
+                grid=(r_tot * 256, T, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(T * r_tot,)],
+                output_dtypes=[mx.float32],
+            )[0]
+        out = _lora_b_add_q8(
+            inputs=[h, bq, bsc, bbi, meta, yf, a_arr],
+            template=[("M", size), ("R_TOT", r_tot)],
+            grid=(((size + 255) // 256) * 256, T, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(T * size,)],
+            output_dtypes=[mx.float32],
+        )[0]
+    else:
+        chunks = []
+        for s in range(0, T, 16384):
+            e = min(T, s + 16384)
+            dt = e - s
+            xs = xf[s * in_dim : e * in_dim]
+            ys = yf[s * size : e * size]
+            if x1f is None:
+                h = _lora_a_q8_plain(
+                    inputs=[xs, aq, asc, abi],
+                    template=[("K", in_dim), ("R", r_tot)],
+                    grid=(r_tot * 256, dt, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(dt * r_tot,)],
+                    output_dtypes=[mx.float32],
+                )[0]
+            else:
+                x1s = x1f[s * in_dim : e * in_dim]
+                h = _lora_a_q8_gated(
+                    inputs=[xs, x1s, aq, asc, abi],
+                    template=[("K", in_dim), ("R", r_tot)],
+                    grid=(r_tot * 256, dt, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(dt * r_tot,)],
+                    output_dtypes=[mx.float32],
+                )[0]
+            chunks.append(
+                _lora_b_add_q8(
+                    inputs=[h, bq, bsc, bbi, meta, ys, a_arr],
+                    template=[("M", size), ("R_TOT", r_tot)],
+                    grid=(((size + 255) // 256) * 256, dt, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(dt * size,)],
+                    output_dtypes=[mx.float32],
+                )[0]
+            )
+        out = mx.concatenate(chunks, axis=0)
+    out = out.reshape(y.shape)
+    return out if out.dtype == y.dtype else out.astype(y.dtype)
+
+
+def _apply_one_compiled(comp: tuple, alpha: mx.array | None, x: mx.array, y: mx.array, x1: mx.array | None) -> mx.array:
+    if comp[0] == "q8_metal":
+        return _apply_one_q8_metal(comp, alpha, x, y, x1)
+    if comp[0] == "q8":
+        _, aq, asc, abi, bq, bsc, bbi = comp
+        xf = x if x.dtype == asc.dtype else x.astype(asc.dtype)
+        if x1 is None:
+            if alpha is None:
+                out = _lora_add_plain_q8_unit(xf, aq, asc, abi, bq, bsc, bbi, y if y.dtype == asc.dtype else y.astype(asc.dtype))
+            else:
+                out = _lora_add_plain_q8_1(xf, aq, asc, abi, bq, bsc, bbi, alpha, y if y.dtype == asc.dtype else y.astype(asc.dtype))
+        else:
+            x1f = x1 if x1.dtype == asc.dtype else x1.astype(asc.dtype)
+            if alpha is None:
+                out = _lora_add_gated_q8_unit(xf, x1f, aq, asc, abi, bq, bsc, bbi, y if y.dtype == asc.dtype else y.astype(asc.dtype))
+            else:
+                out = _lora_add_gated_q8_1(xf, x1f, aq, asc, abi, bq, bsc, bbi, alpha, y if y.dtype == asc.dtype else y.astype(asc.dtype))
+        return out if out.dtype == y.dtype else out.astype(y.dtype)
+    _, a_t, b_t = comp
+    if x1 is None:
+        return _lora_add_plain_unit(x, a_t, b_t, y) if alpha is None else _lora_add_plain_1(x, a_t, b_t, alpha, y)
+    return _lora_add_gated_unit(x, x1, a_t, b_t, y) if alpha is None else _lora_add_gated_1(x, x1, a_t, b_t, alpha, y)
+
+
+def _apply_lora_active(active: tuple, x: mx.array, y: mx.array, x1: mx.array | None) -> mx.array:
+    for comp, alpha in active:
+        y = _apply_one_compiled(comp, alpha, x, y, x1)
+    return y
+
+
+class LoRACartridgeBank:
+    """Hot-swappable Q8/FP16 LoRA cartridge bank on `fast_q35.Stage`s (<0.1 ms swap)."""
+
+    def __init__(self, model=None):
+        self.enabled = False
+        self._active: list[tuple[str, float]] = []
+        self._cartridges: dict[str, dict[int, tuple]] = {}
+        self._suffix_to_stage: dict[str, tuple[Stage, str, int, int]] = {}
+        self._stage_sizes: dict[int, int] = {}
+        self._stages: list[Stage] = []
+        if model is not None:
+            self.attach(model)
+
+    def attach(self, model) -> "LoRACartridgeBank":
+        self._stages = list(getattr(model, "lamq_stages", ()))
+        self._suffix_to_stage.clear()
+        self._stage_sizes.clear()
+        for st in self._stages:
+            sid = id(st)
+            max_hi = 0
+            for attr, full_name in getattr(st, "names", {}).items():
+                lo, hi = st.slices[attr]
+                max_hi = max(max_hi, int(hi))
+                self._suffix_to_stage[_layer_suffix(full_name)] = (st, attr, int(lo), int(hi))
+            self._stage_sizes[sid] = max_hi
+            st.correction = self
+            st._lora_pair = None
+        return self
+
+    def add_cartridge(
+        self,
+        name: str,
+        weights: dict[str, tuple] | str | Path,
+        *,
+        quantize_q8: bool = False,
+        group_size: int = 64,
+        dtype=mx.float16,
+    ) -> dict[str, int]:
+        """Register and compile a LoRA cartridge from a dict, `.npz`, or PEFT directory / `.safetensors`."""
+        if isinstance(weights, (str, Path)):
+            p = Path(weights)
+            if p.is_dir() or p.suffix == ".safetensors":
+                weights = _load_peft_lora_weights(p)
+            else:
+                npz = np.load(p, allow_pickle=False)
+                parsed: dict[str, tuple] = {}
+                for k in npz.files:
+                    if k.endswith(".lora_A"):
+                        base = k[: -len(".lora_A")]
+                        sc = float(npz[f"{base}.scale"]) if f"{base}.scale" in npz.files else 1.0
+                        parsed[base] = (npz[k], npz[f"{base}.lora_B"], sc)
+                weights = parsed
+
+        stage_parts: dict[int, list[tuple[int, int, np.ndarray, np.ndarray]]] = {}
+        matched = 0
+        for mod_name, entry in weights.items():
+            A_raw, B_raw, scale = entry
+            hit = self._suffix_to_stage.get(_layer_suffix(str(mod_name)))
+            if hit is None:
+                continue
+            st, _attr, lo, hi = hit
+            a_np = np.asarray(A_raw, dtype=np.float32)
+            b_np = np.asarray(B_raw, dtype=np.float32) * float(scale)
+            stage_parts.setdefault(id(st), []).append((lo, hi, a_np, b_np))
+            matched += 1
+
+        compiled: dict[int, tuple] = {}
+        eval_bufs: list[mx.array] = []
+        for sid, parts in stage_parts.items():
+            parts.sort(key=lambda p: p[0])
+            size = int(self._stage_sizes[sid])
+            in_dim = int(parts[0][2].shape[1])
+            padded_ranks = [((int(p[2].shape[0]) + 3) // 4) * 4 for p in parts]
+            r_tot_padded = sum(padded_ranks)
+            r_max = max(padded_ranks) if padded_ranks else 0
+
+            if quantize_q8 and in_dim % 64 == 0 and len(parts) <= 4 and 0 < r_tot_padded <= 512:
+                a_blocks = []
+                bq_rows = np.zeros((size, r_max), dtype=np.uint8)
+                bsc_np = np.ones((size,), dtype=np.float32)
+                bbi_np = np.zeros((size,), dtype=np.float32)
+                meta_np = np.zeros((16,), dtype=np.int32)
+                for s_idx in range(4):
+                    meta_np[4 * s_idx + 2] = -1
+                r_cursor = 0
+                for s_idx, ((lo, hi, a_np, b_np), r_pad) in enumerate(zip(parts, padded_ranks)):
+                    r_raw = int(a_np.shape[0])
+                    if r_pad > r_raw:
+                        a_pad = np.zeros((r_pad, in_dim), dtype=np.float32)
+                        a_pad[:r_raw] = a_np
+                        b_pad = np.zeros((hi - lo, r_pad), dtype=np.float32)
+                        b_pad[:, :r_raw] = b_np
+                    else:
+                        a_pad, b_pad = a_np, b_np
+                    a_blocks.append(a_pad)
+                    bq_s, bsc_s, bbi_s = _quantize_rows_u8_np(b_pad, active_cols=r_raw)
+                    bq_rows[lo:hi, :r_pad] = bq_s
+                    bsc_np[lo:hi] = bsc_s
+                    bbi_np[lo:hi] = bbi_s
+                    meta_np[4 * s_idx : 4 * s_idx + 4] = [lo, hi, r_cursor, r_pad]
+                    r_cursor += r_pad
+                a_full = np.concatenate(a_blocks, axis=0)
+                aq_np, asc_np, abi_np = _quantize_groups_u8_np(a_full, group_size=64)
+                bq_coal = np.ascontiguousarray(bq_rows.reshape(size, r_max // 4, 4).transpose(1, 0, 2))
+                aq, asc, abi = mx.array(aq_np), mx.array(asc_np), mx.array(abi_np)
+                bq, bsc, bbi, meta = mx.array(bq_coal), mx.array(bsc_np), mx.array(bbi_np), mx.array(meta_np)
+                compiled[sid] = ("q8_metal", in_dim, size, r_tot_padded, aq, asc, abi, bq, bsc, bbi, meta)
+                eval_bufs.extend((aq, asc, abi, bq, bsc, bbi, meta))
+                continue
+
+            mx_parts = [(lo, hi, mx.array(a_np).astype(dtype), mx.array(b_np).astype(dtype)) for lo, hi, a_np, b_np in parts]
+            a_cat = mx.concatenate([p[2] for p in mx_parts], axis=0)
+            b_blocks = []
+            for lo, hi, _A, B_sc in mx_parts:
+                r_k = int(B_sc.shape[1])
+                if lo == 0 and hi == size:
+                    b_blocks.append(B_sc)
+                else:
+                    row = []
+                    if lo > 0:
+                        row.append(mx.zeros((lo, r_k), dtype=B_sc.dtype))
+                    row.append(B_sc)
+                    if hi < size:
+                        row.append(mx.zeros((size - hi, r_k), dtype=B_sc.dtype))
+                    b_blocks.append(mx.concatenate(row, axis=0))
+            b_cat = mx.concatenate(b_blocks, axis=1)
+            sum_r = int(a_cat.shape[0])
+            if quantize_q8 and in_dim % 64 == 0 and sum_r >= 32:
+                pad_r = (-sum_r) % 32
+                if pad_r > 0:
+                    a_q_in = mx.concatenate([a_cat, mx.zeros((pad_r, in_dim), dtype=dtype)], axis=0).astype(mx.float32)
+                    b_q_in = mx.concatenate([b_cat, mx.zeros((size, pad_r), dtype=dtype)], axis=1).astype(mx.float32)
+                else:
+                    a_q_in, b_q_in = a_cat.astype(mx.float32), b_cat.astype(mx.float32)
+                aq, asc, abi = mx.quantize(a_q_in, group_size=64, bits=8)
+                bq, bsc, bbi = mx.quantize(b_q_in, group_size=32, bits=8)
+                compiled[sid] = ("q8", aq, asc, abi, bq, bsc, bbi)
+                eval_bufs.extend((aq, asc, abi, bq, bsc, bbi))
+            else:
+                a_t = mx.contiguous(a_cat.T) if hasattr(mx, "contiguous") else mx.array(a_cat.T)
+                b_t = mx.contiguous(b_cat.T) if hasattr(mx, "contiguous") else mx.array(b_cat.T)
+                compiled[sid] = ("fp16", a_t, b_t)
+                eval_bufs.extend((a_t, b_t))
+
+        if eval_bufs:
+            mx.eval(*eval_bufs)
+        self._cartridges[str(name)] = compiled
+        return {"matched_matrices": matched, "matched_stages": len(compiled)}
+
+    def set_active(self, weights: dict[str, float] | None) -> list[tuple[str, float]]:
+        """Hot-swap active cartridge weights in <0.1 ms with zero allocations."""
+        active = [
+            (str(k), round(float(v), 6))
+            for k, v in (weights or {}).items()
+            if str(k) in self._cartridges and abs(float(v)) > 1e-6
+        ]
+        active.sort()
+        self._active = active
+        if not active:
+            self.enabled = False
+            for st in self._stages:
+                st._lora_pair = None
+            return []
+        self.enabled = True
+        alphas = [
+            (self._cartridges[nm], None if abs(w - 1.0) < 1e-6 else mx.array([w], dtype=mx.float32))
+            for nm, w in active
+        ]
+        for st in self._stages:
+            sid = id(st)
+            items = tuple((cmap[sid], a_arr) for cmap, a_arr in alphas if sid in cmap)
+            st._lora_pair = items if items else None
+        return list(active)
+
+    def apply(self, stage: Stage, x: mx.array, y: mx.array, x1: mx.array | None = None) -> mx.array:
+        active = stage._lora_pair
+        if active is None:
+            return y
+        return _apply_lora_active(active, x, y, x1)

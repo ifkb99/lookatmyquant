@@ -1,0 +1,103 @@
+{
+ "gpu": {
+  "name": "NVIDIA H100 80GB HBM3",
+  "cc": [
+   9,
+   0
+  ],
+  "sms": 132,
+  "l2_bytes": 52428800,
+  "smem_per_sm": 233472,
+  "smem_per_block_optin": 232448,
+  "l1_per_sm": 262144,
+  "mem_gbs": 3352.3,
+  "key": "nvidia-h100-80gb-hbm3_sm90_132sm"
+ },
+ "measured": "2026-12-05",
+ "versions": {
+  "torch": "2.15.0",
+  "triton": "3.9.0",
+  "cuda": "12.8",
+  "driver": "NVIDIA H100 80GB HBM3",
+  "python": "3.12"
+ },
+ "params": {
+  "multitable": {
+   "rtr1": 2,
+   "rtr2": 2,
+   "rtr3": 2
+  },
+  "gemv": {
+   "moe": [
+    16,
+    16,
+    2,
+    2
+   ],
+   "dense": [
+    16,
+    16,
+    4,
+    2
+   ],
+   "single:ht": [
+    16,
+    32,
+    4,
+    2
+   ],
+   "single:rt": [
+    32,
+    32,
+    8,
+    2
+   ],
+   "single:lm6": [
+    16,
+    32,
+    4,
+    2
+   ],
+   "single:lm8": [
+    16,
+    32,
+    8,
+    2
+   ],
+   "single:nvfp4": [
+    16,
+    16,
+    2,
+    2
+   ]
+  },
+  "attn_nsplit": 32,
+  "attn_block_k": 16,
+  "prefill": [
+   64,
+   64
+  ]
+ },
+ "detail": {
+  "dram_gbs_measured": 2906.9,
+  "lookup_curve_kb_gps": [
+   [4, 1173.6],
+   [8, 920.6],
+   [16, 822.4],
+   [32, 769.7],
+   [64, 740.0],
+   [96, 752.3],
+   [128, 735.1],
+   [192, 734.4],
+   [256, 304.5],
+   [512, 163.4],
+   [2048, 140.2]
+  ],
+  "multitable": {
+   "rtr1": {"single_us": 95.3, "two_weight_us": 66.4, "table_kb": 32},
+   "rtr2": {"single_us": 93.2, "two_weight_us": 65.4, "table_kb": 64},
+   "rtr3": {"single_us": 97.8, "two_weight_us": 75.2, "table_kb": 128}
+  },
+  "moe": {"default_us": 110.2, "best_us": 70.3, "best_cfg": [16, 16, 2, 2]}
+ }
+}

@@ -14,9 +14,11 @@ Matches Hugging Face PR #51050 `modeling_inkling2_loop.py` line-for-line:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -25,13 +27,17 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from ..inkling_codec import build_latin_codec_mask, resolve_codec
+
 from .fast_kernels import (
     FMT_ID,
     DenseStage,
     UnifiedMoESide,
+    _has_mpp,
     _is_m4,
     fp8_e4m3_quantize_f16_to_u8,
     kv_h128_q4_quantize,
+    kv_rht128_lm_quantize,
     block_attn_res_fused,
     block_attn_res_norm_rht_fast,
     build_fast_luts,
@@ -45,16 +51,30 @@ from .fast_kernels import (
     msg_blend_norm_3x_fused,
     msg_blend_norm_fused,
     msg_blend_norm_rht_fast,
+    plan_unified_moe_evolved,
     q_rel_clip_fused,
     qkv_rel_prep_sliding_fused,
     rht_in_2304_fast,
     rht_in_3072_gated_fast,
     rht_out_1024_fast,
+    rht_out_2304_1d_fast,
     rht_out_2304_fast,
+    rht_out_3072_fast,
+    rht_out_384_fast,
     short_conv4_res_fused,
     sigmoid_top8_norm_and_plan_fast,
     sigmoid_top8_norm_fast,
     swiglu_rht_1152_fast,
+)
+from .k2v1_disk import DiskQ8LRUSlot
+from .k2v1_kernels import (
+    gqa_flash_sdpa_q8_slab,
+    gqa_k2v1_lru_sdpa_fast,
+    gqa_k2v1_twotier_sdpa_fast,
+    gqa_relpos_sdpa_q8,
+    k2_lookahead_prob_score_fast,
+    kv_q8_quantize,
+    merge_q8_prefill_slabs,
 )
 from .kernels import (
     HASH_MULT_U32,
@@ -65,6 +85,15 @@ from .kernels import (
     trellis_dense_matmul,
     trellis_matvec,
     trellis_moe_grouped,
+)
+from .split import (
+    L18FlashMemory,
+    L18State,
+    SplitInt8Embed,
+    SplitPackedMoE,
+    SplitStore,
+    load_luts,
+    load_packed_arrays,
 )
 
 NVFP4_FID = 7
@@ -78,6 +107,93 @@ FMT_PARAMS = {
     "rtr3": (3, 1, 4096, 0),
     "rtr4": (4, 1, 4096, 0),
 }
+
+
+GLOBAL_KV_MODES = (
+    "fp16",
+    "fp8",
+    "q8",
+    "q8_0",
+    "q4",
+    "lm4",
+    "lm4_3",
+    "lm4_2",
+    "lm3",
+    "lm3_2",
+    "lm2",
+    "lm2_1",
+    "k2v1",
+    "k2v1_disk",
+    "nested",
+)
+_LM_MODE_BITS: dict[str, tuple[int, int]] = {
+    "lm4": (4, 4),
+    "lm4_3": (4, 3),
+    "lm4_2": (4, 2),
+    "lm3": (3, 3),
+    "lm3_2": (3, 2),
+    "lm2": (2, 2),
+    "lm2_1": (2, 1),
+}
+
+
+def parse_global_kv_plan(spec: str | dict[int, tuple[int, int]] | None) -> dict[int, tuple[int, int]] | None:
+    """Parse `LAMQ_GLOBAL_KV_PLAN` (e.g. `'5:4,3;11:4,2;17:4,2;23:4,3'`) into `{layer_or_slot: (k_bits, v_bits)}`."""
+    if spec is None:
+        return None
+    out: dict[int, tuple[int, int]] = {}
+    if isinstance(spec, dict):
+        for raw_k, raw_v in spec.items():
+            idx = int(raw_k)
+            if not isinstance(raw_v, (tuple, list)) or len(raw_v) != 2:
+                raise ValueError(f"global_kv_plan entry {raw_k!r} must be (k_bits, v_bits), got {raw_v!r}")
+            kb, vb = int(raw_v[0]), int(raw_v[1])
+            if kb not in (2, 3, 4) or vb not in (1, 2, 3, 4):
+                raise ValueError(f"global_kv_plan bits must have k in (2, 3, 4) and v in (1, 2, 3, 4), got {(kb, vb)!r}")
+            out[idx] = (kb, vb)
+        return dict(sorted(out.items())) if out else None
+    text = str(spec).strip()
+    if not text:
+        return None
+    for item in text.split(";"):
+        part = item.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"Invalid LAMQ_GLOBAL_KV_PLAN entry {part!r}; expected 'idx:k,v' or 'idx:b'")
+        key_s, bits_s = part.split(":", 1)
+        idx = int(key_s.strip())
+        if idx < 0:
+            raise ValueError(f"Negative layer/slot index in LAMQ_GLOBAL_KV_PLAN: {idx}")
+        b_parts = [p.strip() for p in bits_s.split(",")]
+        if len(b_parts) == 1:
+            kb = vb = int(b_parts[0])
+        elif len(b_parts) == 2:
+            kb, vb = int(b_parts[0]), int(b_parts[1])
+        else:
+            raise ValueError(f"Invalid bit spec {bits_s!r} in LAMQ_GLOBAL_KV_PLAN")
+        if kb not in (2, 3, 4) or vb not in (1, 2, 3, 4):
+            raise ValueError(f"LAMQ_GLOBAL_KV_PLAN bits must have k in (2, 3, 4) and v in (1, 2, 3, 4), got {(kb, vb)!r}")
+        out[idx] = (kb, vb)
+    return dict(sorted(out.items())) if out else None
+
+
+def _resolve_slot_kv_bits(
+    cfg: "Inkling2Config",
+    layer_idx: int,
+    slot: int,
+    is_sliding: bool,
+) -> tuple[int, int] | None:
+    """Resolve `(k_bits, v_bits)` for RHT-128 Lloyd-Max global KV slots, or `None` for fp16/fp8/q4."""
+    if is_sliding:
+        return None
+    plan = cfg.global_kv_plan
+    if plan is not None:
+        if slot in plan:
+            return plan[slot]
+        if layer_idx in plan:
+            return plan[layer_idx]
+    return _LM_MODE_BITS.get(cfg.global_kv_mode)
 
 
 @dataclass
@@ -117,10 +233,17 @@ class Inkling2Config:
     moe_ratio_thr: float = 0.0
     moe_renorm: bool = False
     global_kv_mode: str = "fp16"
+    global_kv_plan: dict[int, tuple[int, int]] | None = None
+    shared_loop_kv: bool = False
 
     def __post_init__(self):
-        if self.global_kv_mode not in ("fp16", "fp8", "q4"):
-            raise ValueError("LAMQ_GLOBAL_KV must be fp16, fp8, or q4")
+        self.global_kv_mode = str(self.global_kv_mode).strip().lower()
+        if self.global_kv_mode == "q8_0":
+            self.global_kv_mode = "q8"
+        if self.global_kv_mode not in GLOBAL_KV_MODES:
+            raise ValueError(f"LAMQ_GLOBAL_KV must be one of {GLOBAL_KV_MODES}, got {self.global_kv_mode!r}")
+        if self.global_kv_plan is not None:
+            self.global_kv_plan = parse_global_kv_plan(self.global_kv_plan)
 
     @classmethod
     def from_json(cls, path: Path) -> "Inkling2Config":
@@ -159,6 +282,8 @@ class Inkling2Config:
             loop_passes=lc.get("num_passes", 3),
             loop_gate_rank=lc.get("gate_rank", 64),
             global_kv_mode=os.environ.get("LAMQ_GLOBAL_KV", "fp16"),
+            global_kv_plan=parse_global_kv_plan(os.environ.get("LAMQ_GLOBAL_KV_PLAN")),
+            shared_loop_kv=os.environ.get("LAMQ_SHARED_LOOP_KV", "0").strip().lower() in ("1", "true", "yes"),
         )
 
     @property
@@ -293,17 +418,34 @@ class Inkling2Cache:
         # Generic fallback KV
         self.keys: list[mx.array | None] = [None] * n_slots
         self.values: list[mx.array | None] = [None] * n_slots
-        # Fast pre-allocated unified FP16 / FP8-E4M3 global KV (`[2, 8, cap, 128]`)
+        # Fast pre-allocated unified FP16 / FP8-E4M3 / Q8_0 / H128-Q4 / RHT128-LM / K2V1 Two-Tier global KV
         self.kv_f16: list[mx.array | None] = [None] * n_slots
         self.kv_u8: list[mx.array | None] = [None] * n_slots
         self.kv_q4_sc: list[mx.array | None] = [None] * n_slots
+        self.kv_q8_i8: list[mx.array | None] = [None] * n_slots
+        self.kv_q8_sc: list[mx.array | None] = [None] * n_slots
+        self.kv_disk_lru: list[DiskQ8LRUSlot | None] = [None] * n_slots
+        self.kv_k_u8: list[mx.array | None] = [None] * n_slots
+        self.kv_v_u8: list[mx.array | None] = [None] * n_slots
+        self.kv_k_sc: list[mx.array | None] = [None] * n_slots
+        self.kv_v_sc: list[mx.array | None] = [None] * n_slots
+        self.kv_k_bits: list[int] = [0] * n_slots
+        self.kv_v_bits: list[int] = [0] * n_slots
         self.kv_len: list[int] = [0] * n_slots
         self.kv_start: list[int] = [0] * n_slots
         self.kv_cap: list[int] = [0] * n_slots
         self.kv_is_sliding: list[bool] = [False] * n_slots
+        # Configurable K2V1 two-tier knobs (JetBrains defaults)
+        self.lru_slots: int = max(128, int(os.environ.get("LAMQ_KV_LRU_SLOTS", "4096")))
+        self.prefetch_topk: int = max(64, int(os.environ.get("LAMQ_KV_PREFETCH_TOPK", "1024")))
+        self.recent_exact: int = max(16, int(os.environ.get("LAMQ_KV_RECENT_EXACT", "64")))
+        self.prefill_slab: int = max(1024, int(os.environ.get("LAMQ_KV_PREFILL_SLAB", "32768")))
+        self.disk_temp_dir: str | None = os.environ.get("LAMQ_KV_DISK_DIR") or None
 
         self.conv_states: list[list[mx.array | None]] = [[None, None, None, None] for _ in range(n_slots)]
         self.seq_len: int = 0
+        self.l18_state: L18State | None = None
+        self.router_mode: str | None = None
         self._spec_recording: bool = False
         self._spec_base_seq: int = 0
         self._spec_base_kv_len: list[int] = [0] * n_slots
@@ -330,9 +472,19 @@ class Inkling2Cache:
         new.kv_f16 = [cp(a) for a in self.kv_f16]
         new.kv_u8 = [cp(a) for a in self.kv_u8]
         new.kv_q4_sc = [cp(a) for a in self.kv_q4_sc]
+        new.kv_q8_i8 = [cp(a) for a in self.kv_q8_i8]
+        new.kv_q8_sc = [cp(a) for a in self.kv_q8_sc]
+        new.kv_disk_lru = [None if d is None else d.clone() for d in self.kv_disk_lru]
+        new.kv_k_u8 = [cp(a) for a in self.kv_k_u8]
+        new.kv_v_u8 = [cp(a) for a in self.kv_v_u8]
+        new.kv_k_sc = [cp(a) for a in self.kv_k_sc]
+        new.kv_v_sc = [cp(a) for a in self.kv_v_sc]
+        new.kv_k_bits = list(self.kv_k_bits)
+        new.kv_v_bits = list(self.kv_v_bits)
         new.kv_len, new.kv_start, new.kv_cap = list(self.kv_len), list(self.kv_start), list(self.kv_cap)
         new.kv_is_sliding = list(self.kv_is_sliding)
         new.conv_states = [[cp(a) for a in row] for row in self.conv_states]
+        new.l18_state = None if self.l18_state is None else self.l18_state.clone()
         new._spec_base_kv_len = list(self._spec_base_kv_len)
         new._spec_kv_full = [None] * n_slots
         new._spec_conv_full = [[None, None, None, None] for _ in range(n_slots)]
@@ -346,16 +498,30 @@ class Inkling2Cache:
         if self._fast:
             self._spec_base_kv_len = list(self.kv_len)
 
-    def _compact_sliding_slot(self, slot: int, new_len: int):
+    def _compact_sliding_slot(self, slot: int, new_len: int, *, shrink: bool = False):
         W = self.cfg.sliding_window_size
-        if self.kv_is_sliding[slot] and new_len > W + 256 and self.kv_f16[slot] is not None:
-            shift = new_len - W
+        if not (self.kv_is_sliding[slot] and self.kv_f16[slot] is not None):
+            return
+        compact_cap = W + 256
+        if new_len > compact_cap or (shrink and self.kv_cap[slot] > compact_cap and new_len >= W):
+            keep = min(W, new_len)
+            shift = new_len - keep
             KV = self.kv_f16[slot]
-            KV_new = mx.zeros((2, 8, self.kv_cap[slot], 128), dtype=mx.float16)
-            KV_new[:, :, :W, :] = KV[:, :, shift:new_len, :]
+            new_cap = min(self.kv_cap[slot], compact_cap)
+            KV_new = mx.zeros((2, 8, new_cap, 128), dtype=mx.float16)
+            KV_new[:, :, :keep, :] = KV[:, :, shift:new_len, :]
             self.kv_f16[slot] = KV_new
+            self.kv_cap[slot] = new_cap
             self.kv_start[slot] += shift
-            self.kv_len[slot] = W
+            self.kv_len[slot] = keep
+
+    def trim_sliding(self) -> None:
+        """Reclaim oversized sliding-window prefill slabs down to `W + 256` after prefill finishes."""
+        if not self._fast:
+            return
+        for slot in range(len(self.kv_f16)):
+            if self.kv_is_sliding[slot]:
+                self._compact_sliding_slot(slot, self.kv_len[slot], shrink=True)
 
     def commit_spec_verify(self, k_accept: int, block_len: int):
         """Roll back KV & conv states after verifying `block_len` tokens and accepting the first `k_accept` (`1..block_len`)."""
@@ -367,6 +533,8 @@ class Inkling2Cache:
             if self._fast:
                 new_len = self._spec_base_kv_len[slot] + k_accept
                 self.kv_len[slot] = new_len
+                if self.kv_disk_lru[slot] is not None:
+                    self.kv_disk_lru[slot].rollback(new_len)
                 self._compact_sliding_slot(slot, new_len)
             else:
                 kv = self._spec_kv_full[slot]
@@ -412,11 +580,18 @@ class Inkling2Cache:
         for slot in range(len(self.keys)):
             if self._fast:
                 base = self._spec_base_kv_len[slot]
-                for buffers in (self.kv_f16, self.kv_u8, self.kv_q4_sc):
+                for buffers in (self.kv_f16, self.kv_u8, self.kv_q4_sc, self.kv_q8_i8, self.kv_q8_sc):
                     buffer = buffers[slot]
                     if buffer is not None:
                         gathered = buffer[:, :, base : base + block_len, :][:, :, idx_mx, :]
                         buffer[:, :, base : base + k_accept, :] = gathered
+                for buffers in (self.kv_k_u8, self.kv_v_u8, self.kv_k_sc, self.kv_v_sc):
+                    buffer = buffers[slot]
+                    if buffer is not None:
+                        gathered = buffer[:, base : base + block_len, :][:, idx_mx, :]
+                        buffer[:, base : base + k_accept, :] = gathered
+                if self.kv_disk_lru[slot] is not None:
+                    self.kv_disk_lru[slot].commit_tree(base, accepted_path, block_len)
                 new_len = base + k_accept
                 self.kv_len[slot] = new_len
                 self._compact_sliding_slot(slot, new_len)
@@ -465,13 +640,175 @@ class Inkling2Cache:
             self._spec_conv_pair[slot][conv_idx] = (prev, x_btc)
         self.conv_states[slot][conv_idx] = new_prev
 
-    def update_kv_f16(self, slot: int, kv_f16: mx.array, is_sliding: bool) -> tuple[mx.array, int, int, int, bool, mx.array | None]:
-        """Pre-allocated unified FP16 (sliding) or FP8 / H128-Q4 (global) KV append."""
+    def lm_spec(self, slot: int) -> tuple[mx.array, mx.array, mx.array, mx.array, int, int] | None:
+        """Return `(K_buf, K_sc, V_buf, V_sc, k_bits, v_bits)` for an RHT-128 Lloyd-Max KV slot, else `None`."""
+        if self.kv_k_u8[slot] is None:
+            return None
+        return (
+            self.kv_k_u8[slot],
+            self.kv_k_sc[slot],
+            self.kv_v_u8[slot],
+            self.kv_v_sc[slot],
+            self.kv_k_bits[slot],
+            self.kv_v_bits[slot],
+        )
+
+    @staticmethod
+    def _grow_cap(cur_cap: int, need: int) -> int:
+        aligned = ((need + 255) // 256) * 256
+        if cur_cap <= 0:
+            return aligned
+        if cur_cap < 16384:
+            return max(aligned, cur_cap * 2)
+        return max(aligned, ((cur_cap + max(16384, cur_cap // 2) + 255) // 256) * 256)
+
+    def kv_bytes(self) -> int:
+        """Exact allocated RAM KV buffer bytes across all active slots (deduplicating aliased arrays)."""
+        seen: set[int] = set()
+        total = 0
+        for buffers in (
+            self.kv_f16,
+            self.kv_u8,
+            self.kv_q4_sc,
+            self.kv_q8_i8,
+            self.kv_q8_sc,
+            self.kv_k_u8,
+            self.kv_v_u8,
+            self.kv_k_sc,
+            self.kv_v_sc,
+            self.keys,
+            self.values,
+        ):
+            for buf in buffers:
+                if buf is not None and id(buf) not in seen:
+                    seen.add(id(buf))
+                    total += int(buf.nbytes)
+        for d in self.kv_disk_lru:
+            if d is not None and id(d) not in seen:
+                seen.add(id(d))
+                total += d.ram_bytes()
+        return total
+
+    def kv_disk_bytes(self) -> int:
+        """Total bytes stored in NVMe-backed Q8 temp files (`k2v1_disk` mode)."""
+        seen: set[int] = set()
+        total = 0
+        for d in self.kv_disk_lru:
+            if d is not None and id(d) not in seen:
+                seen.add(id(d))
+                total += d.disk_bytes()
+        return total
+
+    def close(self) -> None:
+        """Release any open NVMe temp files held by `k2v1_disk` slots."""
+        for d in self.kv_disk_lru:
+            if d is not None:
+                d.close()
+
+    def update_kv_f16(
+        self,
+        slot: int,
+        kv_f16: mx.array,
+        is_sliding: bool,
+        *,
+        commit: bool = True,
+        layer_idx: int | None = None,
+        lm_bits: tuple[int, int] | None = None,
+    ) -> tuple[mx.array | None, int, int, int, bool, mx.array | None]:
+        """Pre-allocated unified FP16 (sliding) or FP8 / Q8 / H128-Q4 / RHT128-LM / K2V1 Two-Tier (global) KV append.
+
+        When `commit=False` (used by `shared_loop_kv` on early loop passes), writes the current
+        step's `[cur : cur + T]` K/V transiently into `slot` without advancing `kv_len[slot]`,
+        so later loop passes overwrite the same tail slice and the final pass commits it.
+        """
         T = int(kv_f16.shape[2])
         cur = self.kv_len[slot]
         self.kv_is_sliding[slot] = is_sliding
+        if lm_bits is not None:
+            bits = None if (is_sliding or not self._fast) else lm_bits
+        elif self._fast:
+            eff_layer = slot if layer_idx is None else layer_idx
+            bits = _resolve_slot_kv_bits(self.cfg, eff_layer, slot, is_sliding)
+        else:
+            bits = None
+        if bits is not None:
+            k_bits, v_bits = int(bits[0]), int(bits[1])
+            k_u8, k_sc = kv_rht128_lm_quantize(kv_f16[0], k_bits)
+            v_u8, v_sc = kv_rht128_lm_quantize(kv_f16[1], v_bits)
+            need = cur + T
+            for new, buffers in (
+                (k_u8, self.kv_k_u8),
+                (k_sc, self.kv_k_sc),
+                (v_u8, self.kv_v_u8),
+                (v_sc, self.kv_v_sc),
+            ):
+                buffer = buffers[slot]
+                if buffer is None or need > buffer.shape[1] or buffer.shape[-1] != new.shape[-1]:
+                    cur_c = 0 if (buffer is None or buffer.shape[-1] != new.shape[-1]) else int(buffer.shape[1])
+                    capacity = self._grow_cap(cur_c, need)
+                    larger = mx.zeros((new.shape[0], capacity, new.shape[-1]), dtype=new.dtype)
+                    if buffer is not None and cur > 0 and buffer.shape[-1] == new.shape[-1]:
+                        larger[:, :cur, :] = buffer[:, :cur, :]
+                    buffer = buffers[slot] = larger
+                buffer[:, cur:need, :] = new
+            self.kv_k_bits[slot] = k_bits
+            self.kv_v_bits[slot] = v_bits
+            self.kv_cap[slot] = self.kv_k_u8[slot].shape[1]
+            if commit:
+                self.kv_len[slot] = need
+            return None, need, self.kv_start[slot], self.kv_cap[slot], False, None
         mode = "fp16" if (is_sliding or not self._fast) else self.cfg.global_kv_mode
-        if mode != "fp16":
+        if mode in ("q8", "k2v1", "k2v1_disk"):
+            need = cur + T
+            q8_i8, q8_sc = kv_q8_quantize(kv_f16)
+            if mode in ("q8", "k2v1"):
+                for new, buffers in ((q8_i8, self.kv_q8_i8), (q8_sc, self.kv_q8_sc)):
+                    buffer = buffers[slot]
+                    if buffer is None or need > buffer.shape[2]:
+                        cur_c = 0 if buffer is None else int(buffer.shape[2])
+                        capacity = self._grow_cap(cur_c, need)
+                        larger = mx.zeros((*new.shape[:2], capacity, new.shape[-1]), dtype=new.dtype)
+                        if buffer is not None and cur > 0:
+                            larger[:, :, :cur, :] = buffer[:, :, :cur, :]
+                        buffer = buffers[slot] = larger
+                    buffer[:, :, cur:need, :] = new
+            else:  # k2v1_disk: persist exact Q8_0 to NVMe + update 4K RAM LRU
+                dslot = self.kv_disk_lru[slot]
+                if dslot is None:
+                    dslot = self.kv_disk_lru[slot] = DiskQ8LRUSlot(
+                        lru_slots=self.lru_slots,
+                        n_sinks=4,
+                        recent_protect=self.recent_exact,
+                        temp_dir=self.disk_temp_dir,
+                    )
+                dslot.append_chunk(cur, q8_i8, q8_sc, commit=commit)
+            if mode in ("k2v1", "k2v1_disk"):
+                k_u8, k_sc = kv_rht128_lm_quantize(kv_f16[0], 2)
+                v_u8, v_sc = kv_rht128_lm_quantize(kv_f16[1], 1)
+                for new, buffers in (
+                    (k_u8, self.kv_k_u8),
+                    (k_sc, self.kv_k_sc),
+                    (v_u8, self.kv_v_u8),
+                    (v_sc, self.kv_v_sc),
+                ):
+                    buffer = buffers[slot]
+                    if buffer is None or need > buffer.shape[1]:
+                        cur_c = 0 if buffer is None else int(buffer.shape[1])
+                        capacity = self._grow_cap(cur_c, need)
+                        larger = mx.zeros((new.shape[0], capacity, new.shape[-1]), dtype=new.dtype)
+                        if buffer is not None and cur > 0:
+                            larger[:, :cur, :] = buffer[:, :cur, :]
+                        buffer = buffers[slot] = larger
+                    buffer[:, cur:need, :] = new
+                self.kv_k_bits[slot] = 2
+                self.kv_v_bits[slot] = 1
+                self.kv_cap[slot] = self.kv_k_u8[slot].shape[1]
+            else:
+                self.kv_cap[slot] = self.kv_q8_i8[slot].shape[2]
+            if commit:
+                self.kv_len[slot] = need
+            return None, need, self.kv_start[slot], self.kv_cap[slot], False, None
+        if mode in ("fp8", "q4"):
             if mode == "q4":
                 quantized, scales = kv_h128_q4_quantize(kv_f16)
             else:
@@ -483,15 +820,19 @@ class Inkling2Cache:
                     continue
                 buffer = buffers[slot]
                 if buffer is None or need > buffer.shape[2]:
-                    capacity = ((need + 255) // 256) * 256
+                    cur_c = 0 if buffer is None else int(buffer.shape[2])
+                    capacity = self._grow_cap(cur_c, need)
                     larger = mx.zeros((*new.shape[:2], capacity, new.shape[-1]), dtype=new.dtype)
                     if buffer is not None and cur > 0:
                         larger[:, :, :cur, :] = buffer[:, :, :cur, :]
                     buffer = buffers[slot] = larger
                 buffer[:, :, cur:need, :] = new
             self.kv_cap[slot] = self.kv_u8[slot].shape[2]
-            self.kv_len[slot] = need
+            if commit:
+                self.kv_len[slot] = need
             return self.kv_u8[slot], need, self.kv_start[slot], self.kv_cap[slot], mode == "fp8", self.kv_q4_sc[slot]
+        if mode == "nested":
+            raise NotImplementedError("global_kv_mode='nested' requires nested KV support or a global_kv_plan override")
         W = self.cfg.sliding_window_size
         if is_sliding and not self._spec_recording and cur + T > self.kv_cap[slot] and cur > W:
             shift = cur - W
@@ -505,7 +846,7 @@ class Inkling2Cache:
             cur = W
         need = cur + T
         if self.kv_f16[slot] is None or need > self.kv_cap[slot]:
-            new_cap = ((need + 255) // 256) * 256
+            new_cap = ((need + 255) // 256) * 256 if is_sliding else self._grow_cap(self.kv_cap[slot], need)
             KV_new = mx.zeros((2, 8, new_cap, 128), dtype=mx.float16)
             if self.kv_f16[slot] is not None and cur > 0:
                 KV_new[:, :, :cur, :] = self.kv_f16[slot][:, :, :cur, :]
@@ -513,15 +854,26 @@ class Inkling2Cache:
             self.kv_cap[slot] = new_cap
         KV_buf = self.kv_f16[slot]
         KV_buf[:, :, cur:need, :] = kv_f16
-        self.kv_len[slot] = need
+        if commit:
+            self.kv_len[slot] = need
         return KV_buf, need, self.kv_start[slot], self.kv_cap[slot], False, None
 
-    def update_kv(self, slot: int, k: mx.array, v: mx.array, is_sliding: bool) -> tuple[mx.array, mx.array]:
+    def update_kv(
+        self,
+        slot: int,
+        k: mx.array,
+        v: mx.array,
+        is_sliding: bool,
+        *,
+        commit: bool = True,
+    ) -> tuple[mx.array, mx.array]:
         if self.keys[slot] is None:
             K, V = k, v
         else:
             K = mx.concatenate([self.keys[slot], k], axis=2)
             V = mx.concatenate([self.values[slot], v], axis=2)
+        if not commit:
+            return K, V
         if self._spec_recording:
             self._spec_kv_full[slot] = (K, V, is_sliding)
         if is_sliding and K.shape[2] > self.cfg.sliding_window_size:
@@ -552,7 +904,17 @@ class Inkling2Cache:
     def state(self) -> list[mx.array]:
         out: list[mx.array] = []
         if self._fast:
-            for buffers in (self.kv_f16, self.kv_u8, self.kv_q4_sc):
+            for buffers in (
+                self.kv_f16,
+                self.kv_u8,
+                self.kv_q4_sc,
+                self.kv_q8_i8,
+                self.kv_q8_sc,
+                self.kv_k_u8,
+                self.kv_v_u8,
+                self.kv_k_sc,
+                self.kv_v_sc,
+            ):
                 out.extend(kv for kv in buffers if kv is not None)
         else:
             for k, v in zip(self.keys, self.values):
@@ -713,7 +1075,8 @@ class PackedMoE:
         """Full fast MoE taking pre-rotated `x_rot_gu_f16` + `h_mlp_f16` from fused BAR/MsgBlend+Norm+RHT."""
         logits_f16 = h_mlp_f16 @ self.router_w_f16.T
         dyn = (self.cfg.moe_k_max < 8) or (self.cfg.moe_ratio_thr > 0.0)
-        if 2 <= T <= 8:
+        e_plan = None
+        if 2 <= T <= 32:
             if dyn:
                 eids_flat, w_norm, gu_plan, dn_plan = sigmoid_top8_norm_and_plan_fast(
                     logits_f16, self.router_bias, self.cfg.route_scale,
@@ -739,24 +1102,28 @@ class PackedMoE:
             else:
                 eids_flat, w_norm = sigmoid_top8_norm_fast(logits_f16, self.router_bias, self.cfg.route_scale)
             gu_plan = dn_plan = None
-            sc = compute_moe_sorted_offsets(eids_flat) if T > 8 else None
+            if _has_mpp():
+                sc = None
+                e_plan = plan_unified_moe_evolved(eids_flat)
+            else:
+                sc = compute_moe_sorted_offsets(eids_flat) if T > 32 else None
         need_dn_raw = self.dn_unified.has_nvfp4
         if dyn:
-            y_gu = self.gu_unified(x_rot_gu_f16, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, dynamic_routing=True, x_raw_f16=h_mlp_f16)
+            y_gu = self.gu_unified(x_rot_gu_f16, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, dynamic_routing=True, x_raw_f16=h_mlp_f16, evolved_plan=e_plan)
             if need_dn_raw:
                 act_rot, act_raw = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, eids_flat=eids_flat, also_raw=True)
             else:
                 act_rot = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, eids_flat=eids_flat)
                 act_raw = None
-            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, dynamic_routing=True, x_raw_f16=act_raw)
+            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, dynamic_routing=True, x_raw_f16=act_raw, evolved_plan=e_plan)
         else:
-            y_gu = self.gu_unified(x_rot_gu_f16, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, x_raw_f16=h_mlp_f16)
+            y_gu = self.gu_unified(x_rot_gu_f16, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, x_raw_f16=h_mlp_f16, evolved_plan=e_plan)
             if need_dn_raw:
                 act_rot, act_raw = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, also_raw=True)
             else:
                 act_rot = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16)
                 act_raw = None
-            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, x_raw_f16=act_raw)
+            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, x_raw_f16=act_raw, evolved_plan=e_plan)
 
         prev = cache.get_conv_prev(cache_slot, 3, 2304)
         out, new_prev, raw_sum = moe_wsum_sconv4_res_fused(y_dn, w_norm, prev, post_mlp_conv_w, residual, T, tree_lag=tree_lag, skip_zero_w=dyn)
@@ -788,14 +1155,15 @@ class PackedMoE:
             logits_f16 = flat_f16 @ self.router_w_f16.T
             eids_flat, w_norm = sigmoid_top8_norm_fast(logits_f16, self.router_bias, self.cfg.route_scale)
             x_rot = rht_in_2304_fast(flat, self.gu_signs_in, n_signs=1, T=N, out_dtype=mx.float16)
-            sc = compute_moe_sorted_offsets(eids_flat) if N > 8 else None
-            y_gu = self.gu_unified(x_rot, eids_flat, x_div=8, sorted_cache=sc, x_raw_f16=flat_f16)
+            e_plan = plan_unified_moe_evolved(eids_flat) if (_has_mpp() and N > 32) else None
+            sc = None if (_has_mpp() and N > 32) else (compute_moe_sorted_offsets(eids_flat) if N > 8 else None)
+            y_gu = self.gu_unified(x_rot, eids_flat, x_div=8, sorted_cache=sc, x_raw_f16=flat_f16, evolved_plan=e_plan)
             if self.dn_unified.has_nvfp4:
                 act_rot, act_raw = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, also_raw=True)
             else:
                 act_rot = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16)
                 act_raw = None
-            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, x_raw_f16=act_raw)
+            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, x_raw_f16=act_raw, evolved_plan=e_plan)
             out = mx.sum(y_dn.reshape(N, 8, 2304) * w_norm.reshape(N, 8, 1), axis=1)
             return out.reshape(B, T, H)
 
@@ -1021,32 +1389,77 @@ class PackedEmbed:
 
 
 class PackedLMHead:
-    """Executes unpadded `[200058, 2304]` lm_head in ONE fused DenseStage launch + lazy 32K MLX4 draft shortlist."""
+    """Executes unpadded `[200058, 2304]` (or Latin-filtered `[~118.5K, 2304]`) lm_head in ONE fused DenseStage launch + lazy 32K MLX4 draft shortlist."""
 
-    def __init__(self, packed_dir: Path, luts: dict[str, mx.array], fast_luts: dict[str, mx.array] | None, cap: float, hidden_size: int):
+    def __init__(
+        self,
+        packed_dir: Path,
+        luts: dict[str, mx.array],
+        fast_luts: dict[str, mx.array] | None,
+        cap: float,
+        hidden_size: int,
+        *,
+        codec: str = "full",
+        tokenizer: Any | None = None,
+    ):
         self.meta = json.loads((packed_dir / "head_meta.json").read_text())
         self.cap = cap
         self.hidden_size = int(hidden_size)
+        self.codec = resolve_codec(codec)
         self._fast = self.hidden_size == 2304 and fast_luts is not None
-        npz = np.load(packed_dir / "head_packed.npz")
-        order = np.array(npz["order"], dtype=np.int32)
-        inv = np.empty_like(order)
-        inv[order] = np.arange(len(order), dtype=np.int32)
+        npz = load_packed_arrays(packed_dir, "head_packed")
+        order_full = np.array(npz["order"], dtype=np.int32)
+        self.vocab_size = int(len(order_full))
+
+        keep_mask: np.ndarray | None = None
+        if self.codec == "latin":
+            tok = tokenizer
+            if tok is None:
+                from transformers import AutoTokenizer
+
+                tok = AutoTokenizer.from_pretrained(str(packed_dir), local_files_only=True)
+            keep_mask = np.asarray(build_latin_codec_mask(tok, order_full.tolist()), dtype=np.bool_)
+            order = order_full[keep_mask]
+        else:
+            order = order_full
+
+        self.active_vocab_size = int(len(order))
         self.order_np = order
         self.order_mx = mx.array(order)
+        v2o = np.full(self.vocab_size, -1, dtype=np.int32)
+        v2o[order] = np.arange(len(order), dtype=np.int32)
+        self._vocab_to_ord_np = v2o
+        inv = np.where(v2o >= 0, v2o, self.active_vocab_size).astype(np.int32)
         self.inv_order = mx.array(inv)
-        self._draft_cache: dict[tuple[int, int], tuple[mx.array, mx.array, mx.array, mx.array, int]] = {}
+        self._draft_cache: dict[tuple, tuple[mx.array, mx.array, mx.array, mx.array, int]] = {}
 
         if self._fast:
             items = []
+            row_off = 0
             for bm in self.meta:
                 kb = bm["kb"]
                 opt = bm["opt"]
+                b_rows = int(bm["rows"])
+                raw_codes = npz[f"b{kb}_codes"]
+                raw_scales = npz[f"b{kb}_scales"]
+                if keep_mask is not None:
+                    km_b = keep_mask[row_off : row_off + b_rows]
+                    row_off += b_rows
+                    kept_rows = int(km_b.sum())
+                    if kept_rows == 0:
+                        continue
+                    codes_sel = np.ascontiguousarray(raw_codes.reshape(b_rows, -1)[km_b])
+                    scales_sel = np.ascontiguousarray(raw_scales.reshape(b_rows)[km_b])
+                else:
+                    row_off += b_rows
+                    kept_rows = b_rows
+                    codes_sel = raw_codes
+                    scales_sel = raw_scales
                 it: dict[str, Any] = {
                     "fmt": opt,
-                    "m": int(bm["rows"]),
-                    "codes": npz[f"b{kb}_codes"],
-                    "scales": npz[f"b{kb}_scales"],
+                    "m": kept_rows,
+                    "codes": codes_sel,
+                    "scales": scales_sel,
                     "signs_in": npz[f"b{kb}_signs_in"].astype(np.float32),
                 }
                 if opt.startswith("lm"):
@@ -1060,15 +1473,34 @@ class PackedLMHead:
         else:
             self.stage = None
             self.buckets: list[dict[str, Any]] = []
+            row_off = 0
             for bm in self.meta:
                 kb = bm["kb"]
                 opt = bm["opt"]
+                b_rows = int(bm["rows"])
+                raw_codes = npz[f"b{kb}_codes"]
+                raw_scales = npz[f"b{kb}_scales"]
+                if keep_mask is not None:
+                    km_b = keep_mask[row_off : row_off + b_rows]
+                    row_off += b_rows
+                    kept_rows = int(km_b.sum())
+                    if kept_rows == 0:
+                        continue
+                    codes_sel = np.ascontiguousarray(raw_codes.reshape(b_rows, -1)[km_b])
+                    if opt.startswith("lm"):
+                        codes_sel = codes_sel.reshape(-1)
+                    scales_sel = np.ascontiguousarray(raw_scales.reshape(b_rows)[km_b])
+                else:
+                    row_off += b_rows
+                    kept_rows = b_rows
+                    codes_sel = raw_codes
+                    scales_sel = raw_scales
                 b: dict[str, Any] = {
                     "opt": opt,
-                    "rows": int(bm["rows"]),
+                    "rows": kept_rows,
                     "k": int(bm["k"]),
-                    "codes": mx.array(npz[f"b{kb}_codes"]),
-                    "scales": mx.array(npz[f"b{kb}_scales"]),
+                    "codes": mx.array(codes_sel),
+                    "scales": mx.array(scales_sel),
                     "signs_in": mx.array(npz[f"b{kb}_signs_in"].astype(np.float32)),
                 }
                 if opt.startswith("lm"):
@@ -1079,6 +1511,7 @@ class PackedLMHead:
                     b["hash_mult"] = int(bm["hash_mult"])
                     b["lut"] = luts[opt]
                 self.buckets.append(b)
+            self.nb = len(self.buckets)
 
     def _ordered_logits(self, x2: mx.array) -> mx.array:
         T = int(x2.shape[0])
@@ -1101,14 +1534,23 @@ class PackedLMHead:
             parts.append(y)
         return mx.concatenate(parts, axis=-1)
 
+    def scatter_to_vocab(self, z_ordered: mx.array) -> mx.array:
+        """Scatter active-codec logits `[..., V_active]` back to full `[..., vocab_size]` with `-inf` on masked tokens."""
+        if self.active_vocab_size < self.vocab_size:
+            neg_inf = mx.full((*z_ordered.shape[:-1], 1), -float("inf"), dtype=z_ordered.dtype)
+            return mx.concatenate([z_ordered, neg_inf], axis=-1)[..., self.inv_order]
+        return z_ordered[..., self.inv_order]
+
     def __call__(self, h: mx.array) -> mx.array:
         B, T, H = h.shape
         ordered = self._ordered_logits(h.reshape(B * T, H))
+        if self.active_vocab_size < self.vocab_size:
+            return self.scatter_to_vocab(softcap(ordered, self.cap)).reshape(B, T, -1)
         logits = ordered[:, self.inv_order]
         return softcap(logits, self.cap).reshape(B, T, -1)
 
     def ordered_logits(self, h: mx.array) -> mx.array:
-        """Raw pre-softcap logits `[B, T, V]` in bucket-ordered layout (`col o <-> order_mx[o]`), skipping 200K `inv_order` gather."""
+        """Raw pre-softcap logits `[B, T, V_active]` in bucket-ordered layout (`col o <-> order_mx[o]`), skipping 200K `inv_order` gather."""
         B, T, H = h.shape
         return self._ordered_logits(h.reshape(B * T, H)).reshape(B, T, -1)
 
@@ -1119,42 +1561,90 @@ class PackedLMHead:
         best_ord = mx.argmax(ordered, axis=-1)
         return self.order_mx[best_ord].reshape(B, T)
 
-    def _ensure_draft_head(self, max_buckets: int = 5, bits: int = 4):
-        key = (max_buckets, bits)
+    def _shortlist_key(self, max_buckets: int, bits: int, shortlist_ids: np.ndarray | Sequence[int] | None) -> tuple:
+        if shortlist_ids is None:
+            return ("buckets", int(max_buckets), int(bits))
+        arr = np.asarray(shortlist_ids, dtype=np.int32).reshape(-1)
+        digest = hashlib.blake2b(arr.tobytes(), digest_size=8).hexdigest()
+        return ("custom", digest, int(arr.size), int(bits))
+
+    def _ensure_draft_head(
+        self,
+        max_buckets: int = 5,
+        bits: int = 4,
+        shortlist_ids: np.ndarray | Sequence[int] | None = None,
+    ):
+        key = self._shortlist_key(max_buckets, bits, shortlist_ids)
         if key not in self._draft_cache:
-            nb = min(max_buckets, self.nb)
-            W_full = self.stage.dequant_f16()
-            wqs, scs, bis = [], [], []
-            total_rows = 0
-            for bi in range(nb):
-                lo, hi = self.stage.slices[bi]
-                rows_b = hi - lo
-                total_rows += rows_b
-                Q_b = W_full[lo:hi].astype(mx.float32)  # [rows_b, 2304]
-                W_b = rht_out_2304_fast(Q_b, self.stage.signs_in[bi : bi + 1], mx.zeros((rows_b,), dtype=mx.uint32))
-                wq, sc, bi_q = mx.quantize(W_b.astype(mx.float16), group_size=64, bits=bits)
-                mx.eval(wq, sc, bi_q)
-                wqs.append(wq)
-                scs.append(sc)
-                bis.append(bi_q)
-            del W_full
-            wq_all = mx.concatenate(wqs, axis=0)
-            sc_all = mx.concatenate(scs, axis=0)
-            bi_all = mx.concatenate(bis, axis=0)
-            order_sub = self.order_mx[:total_rows]
-            mx.eval(wq_all, sc_all, bi_all, order_sub)
-            mx.clear_cache()
-            self._draft_cache[key] = (wq_all, sc_all, bi_all, order_sub, bits)
+            if shortlist_ids is None:
+                nb = min(max_buckets, self.nb)
+                W_full = self.stage.dequant_f16()
+                wqs, scs, bis = [], [], []
+                total_rows = 0
+                for bi in range(nb):
+                    lo, hi = self.stage.slices[bi]
+                    rows_b = hi - lo
+                    total_rows += rows_b
+                    Q_b = W_full[lo:hi].astype(mx.float32)  # [rows_b, 2304]
+                    W_b = rht_out_2304_fast(Q_b, self.stage.signs_in[bi : bi + 1], mx.zeros((rows_b,), dtype=mx.uint32))
+                    wq, sc, bi_q = mx.quantize(W_b.astype(mx.float16), group_size=64, bits=bits)
+                    mx.eval(wq, sc, bi_q)
+                    wqs.append(wq)
+                    scs.append(sc)
+                    bis.append(bi_q)
+                del W_full
+                wq_all = mx.concatenate(wqs, axis=0)
+                sc_all = mx.concatenate(scs, axis=0)
+                bi_all = mx.concatenate(bis, axis=0)
+                order_sub = self.order_mx[:total_rows]
+                mx.eval(wq_all, sc_all, bi_all, order_sub)
+                mx.clear_cache()
+                self._draft_cache[key] = (wq_all, sc_all, bi_all, order_sub, bits)
+            else:
+                raw_ids = np.asarray(shortlist_ids, dtype=np.int32).reshape(-1)
+                valid_mask = (raw_ids >= 0) & (raw_ids < self.vocab_size)
+                ords_raw = self._vocab_to_ord_np[raw_ids[valid_mask]]
+                ords_kept = ords_raw[ords_raw >= 0]
+                ords_unique = np.unique(ords_kept)
+                W_full = self.stage.dequant_f16()
+                wqs, scs, bis, vid_parts = [], [], [], []
+                for bi in range(self.nb):
+                    lo, hi = self.stage.slices[bi]
+                    sel = ords_unique[(ords_unique >= lo) & (ords_unique < hi)]
+                    if sel.size == 0:
+                        continue
+                    rows_b = int(sel.size)
+                    Q_b = W_full[mx.array(sel, dtype=mx.int32)].astype(mx.float32)
+                    W_b = rht_out_2304_fast(Q_b, self.stage.signs_in[bi : bi + 1], mx.zeros((rows_b,), dtype=mx.uint32))
+                    wq, sc, bi_q = mx.quantize(W_b.astype(mx.float16), group_size=64, bits=bits)
+                    mx.eval(wq, sc, bi_q)
+                    wqs.append(wq)
+                    scs.append(sc)
+                    bis.append(bi_q)
+                    vid_parts.append(self.order_np[sel])
+                del W_full
+                wq_all = mx.concatenate(wqs, axis=0)
+                sc_all = mx.concatenate(scs, axis=0)
+                bi_all = mx.concatenate(bis, axis=0)
+                order_sub = mx.array(np.concatenate(vid_parts).astype(np.int32))
+                mx.eval(wq_all, sc_all, bi_all, order_sub)
+                mx.clear_cache()
+                self._draft_cache[key] = (wq_all, sc_all, bi_all, order_sub, bits)
         return self._draft_cache[key]
 
-    def get_draft_head_argmax(self, max_buckets: int = 5, bits: int = 4):
-        """Lazily build a compact MLX 4-bit shortlist head over the top Fisher/frequency buckets (`b0..4` = 32,768 rows, ~38 MB).
+    def get_draft_head_argmax(
+        self,
+        max_buckets: int = 5,
+        bits: int = 4,
+        shortlist_ids: np.ndarray | Sequence[int] | None = None,
+    ):
+        """Lazily build a compact MLX 4-bit shortlist head (~32,768 rows, ~38 MB) from custom `shortlist_ids` or `b0..4`.
 
-        Only used by DSpark's 7-step drafter RNN; the target always verifies against the full 200,058-row packed head.
+        Only used by DSpark's 7-step drafter RNN; the target always verifies against the full active packed head.
         """
         if not self._fast:
             return lambda h_1d: self.argmax(h_1d[None, None, :])[0, 0]
-        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits)
+        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits, shortlist_ids=shortlist_ids)
 
         def _draft_argmax(h_1d: mx.array) -> mx.array:
             scores = mx.quantized_matmul(
@@ -1165,7 +1655,12 @@ class PackedLMHead:
 
         return _draft_argmax
 
-    def get_draft_head_topk(self, max_buckets: int = 5, bits: int = 4):
+    def get_draft_head_topk(
+        self,
+        max_buckets: int = 5,
+        bits: int = 4,
+        shortlist_ids: np.ndarray | Sequence[int] | None = None,
+    ):
         """Batched top-k shortlist scorer sharing the cached 32K MLX 4-bit head. Input `[B, 2304]` or `[2304]`, returns `int32[B, k]`."""
         if not self._fast:
             def _fallback_topk(h: mx.array, k: int = 1) -> mx.array:
@@ -1179,13 +1674,13 @@ class PackedLMHead:
                 return mx.take_along_axis(part, ord_k, axis=-1).astype(mx.int32)
             return _fallback_topk
 
-        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits)
+        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits, shortlist_ids=shortlist_ids)
 
         def _draft_topk(h: mx.array, k: int = 1) -> mx.array:
             scores = mx.quantized_matmul(
                 h.reshape(-1, 2304).astype(mx.float16), wq_all, sc_all, bi_all,
                 transpose=True, group_size=64, bits=qbits,
-            )  # [B, 32768]
+            )  # [B, S]
             if k == 1:
                 return order_sub[mx.argmax(scores, axis=-1, keepdims=True)].astype(mx.int32)
             part = mx.argpartition(-scores, k - 1, axis=-1)[:, :k]
@@ -1195,6 +1690,78 @@ class PackedLMHead:
             return order_sub[top_idx].astype(mx.int32)
 
         return _draft_topk
+
+    def get_draft_head_batched_topk_probs(
+        self,
+        max_buckets: int = 5,
+        bits: int = 4,
+        shortlist_ids: np.ndarray | Sequence[int] | None = None,
+    ):
+        """Compiled batched shortlist scorer returning `(vocab_toks: int32[B, k], probs: float32[B, k])` for DynBeam trees."""
+        cache_key = self._shortlist_key(max_buckets, bits, shortlist_ids)
+        cached = getattr(self, "_draft_head_batched_topk_cache", None)
+        if cached is None:
+            cached = {}
+            self._draft_head_batched_topk_cache = cached
+        if cache_key in cached:
+            return cached[cache_key]
+
+        cap = float(self.cap or 0.0)
+        if not self._fast:
+            def _fallback_btp(h_bh: mx.array, k: int) -> tuple[mx.array, mx.array]:
+                h2 = h_bh.reshape(-1, self.hidden_size)
+                z = self(h2[None, :, :])[0].astype(mx.float32)
+                lse = mx.logsumexp(z, axis=-1, keepdims=True)
+                if k <= 1:
+                    idx = mx.argmax(z, axis=-1, keepdims=True).astype(mx.int32)
+                    return idx, mx.exp(mx.take_along_axis(z, idx, axis=-1) - lse)
+                kk = min(int(k), int(z.shape[-1]))
+                part = mx.argpartition(-z, kk - 1, axis=-1)[:, :kk]
+                pv = mx.take_along_axis(z, part, axis=-1)
+                ord_k = mx.argsort(-pv, axis=-1)
+                idx = mx.take_along_axis(part, ord_k, axis=-1).astype(mx.int32)
+                return idx, mx.exp(mx.take_along_axis(pv, ord_k, axis=-1) - lse)
+            cached[cache_key] = _fallback_btp
+            return _fallback_btp
+
+        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits, shortlist_ids=shortlist_ids)
+
+        def _make_compiled_post(k_val: int):
+            if k_val == 1:
+                @mx.compile
+                def _post1(scores: mx.array):
+                    z = mx.tanh(scores / cap) * cap if cap > 0.0 else scores
+                    lse = mx.logsumexp(z, axis=-1, keepdims=True)
+                    idx = mx.argmax(z, axis=-1, keepdims=True).astype(mx.int32)
+                    return order_sub[idx].astype(mx.int32), mx.exp(mx.take_along_axis(z, idx, axis=-1) - lse)
+                return _post1
+
+            @mx.compile
+            def _postk(scores: mx.array):
+                z = mx.tanh(scores / cap) * cap if cap > 0.0 else scores
+                lse = mx.logsumexp(z, axis=-1, keepdims=True)
+                part = mx.argpartition(-z, k_val - 1, axis=-1)[:, :k_val]
+                pv = mx.take_along_axis(z, part, axis=-1)
+                ord_k = mx.argsort(-pv, axis=-1)
+                idx = mx.take_along_axis(part, ord_k, axis=-1).astype(mx.int32)
+                return order_sub[idx].astype(mx.int32), mx.exp(mx.take_along_axis(pv, ord_k, axis=-1) - lse)
+            return _postk
+
+        post_by_k = {1: _make_compiled_post(1), 2: _make_compiled_post(2), 3: _make_compiled_post(3)}
+
+        def _batched_topk_probs(h_bh: mx.array, k: int) -> tuple[mx.array, mx.array]:
+            scores = mx.quantized_matmul(
+                h_bh.reshape(-1, 2304).astype(mx.float16), wq_all, sc_all, bi_all,
+                transpose=True, group_size=64, bits=qbits,
+            ).astype(mx.float32)
+            fn = post_by_k.get(k)
+            if fn is None:
+                fn = _make_compiled_post(int(k))
+                post_by_k[k] = fn
+            return fn(scores)
+
+        cached[cache_key] = _batched_topk_probs
+        return _batched_topk_probs
 
     def get_draft_head_sampler(
         self,
@@ -1413,6 +1980,7 @@ class PackedDecoderLayer:
         luts: dict[str, mx.array],
         fast_luts: dict[str, mx.array] | None,
         st: dict[str, mx.array],
+        split: SplitStore | None = None,
     ):
         self.layer_idx = layer_idx
         self.cfg = cfg
@@ -1423,8 +1991,7 @@ class PackedDecoderLayer:
 
         p = f"model.layers.{layer_idx}."
         meta = json.loads((packed_dir / f"layer_{layer_idx:02d}_meta.json").read_text())
-        npz = np.load(packed_dir / f"layer_{layer_idx:02d}_packed.npz")
-        arrays = {k: npz[k] for k in npz.files}
+        arrays = load_packed_arrays(packed_dir, f"layer_{layer_idx:02d}_packed")
 
         lin_meta = meta["linears"]
         if self._fast:
@@ -1453,6 +2020,11 @@ class PackedDecoderLayer:
                 _lin_item("self_attn.o_proj.gate_proj"),
             ]
             self.qkv_stage = DenseStage(qkv_items, 2304, fast_luts)
+            self.q_only_stage = (
+                DenseStage([qkv_items[0]], 2304, fast_luts)
+                if (not self.is_sliding and cfg.global_kv_mode == "k2v1_disk")
+                else None
+            )
             self.qkv_out_rots = [it.get("signs_out") if it["out_rot"] else None for it in qkv_items]
             self.has_qkv_out_rot = any(r is not None for r in self.qkv_out_rots[:4])
             o_item = _lin_item("self_attn.o_proj.linear")
@@ -1523,12 +2095,60 @@ class PackedDecoderLayer:
                 self.qkv_dm3 = mx.stack(qkv_dm, axis=0)
                 self.qkv_fm3 = mx.stack(qkv_fm, axis=0)
 
-        self.moe = PackedMoE(
-            arrays, luts, fast_luts,
-            st[p + "mlp.gate.weight"],
-            st[p + "mlp.gate.e_score_correction_bias"],
-            cfg,
+        if split is not None:
+            self.moe = SplitPackedMoE(
+                layer_idx, arrays, luts,
+                st[p + "mlp.gate.weight"],
+                st[p + "mlp.gate.e_score_correction_bias"],
+                cfg, split,
+            )
+        else:
+            self.moe = PackedMoE(
+                arrays, luts, fast_luts,
+                st[p + "mlp.gate.weight"],
+                st[p + "mlp.gate.e_score_correction_bias"],
+                cfg,
+            )
+
+    def approx_q_fast(
+        self,
+        h: mx.array,
+        blocks_cat: mx.array | None,
+        n_blocks: int,
+        q_pos0: int,
+        messages: mx.array | None = None,
+    ) -> mx.array:
+        """Compute approximate global query `[24, 128]` from residual state `h` two layers ahead."""
+        cfg = self.cfg
+        h0 = h[:1]
+        b0 = blocks_cat[:, :1, :] if (blocks_cat is not None and n_blocks > 0) else blocks_cat
+        if self.attn_in_q is None:
+            q_h = h0
+        else:
+            q_h = block_attn_res_fused(self.attn_in_q[0:1], b0, n_blocks, h0)[0]
+        if messages is not None:
+            m0 = messages[0][:1]
+            fg_mg = _msg_1x_compiled(q_h, m0, self.qkv_dh3[0], self.qkv_dm3[0], self.qkv_fm3[0])
+            fg = mx.tanh(fg_mg[:, :2304].astype(mx.float32))
+            mg = mx.tanh(fg_mg[:, 2304:].astype(mx.float32))
+            q_h = (1.0 - fg) * q_h.astype(mx.float32) + mg * m0.astype(mx.float32)
+        q_in = rms_norm(q_h, self.q_in_ln, cfg.rms_norm_eps)
+        if self.q_only_stage is not None:
+            x_rot = rht_in_2304_fast(q_in, self.q_only_stage.signs_in, n_signs=1, T=1, split_qkv=False, out_dtype=mx.float16)
+            q_raw = self.q_only_stage.matmul_rotated_f16(x_rot, 1)
+        else:
+            x_rot = rht_in_2304_fast(q_in, self.qkv_stage.signs_in[0:1], n_signs=1, T=1, split_qkv=False, out_dtype=mx.float16)
+            q_raw = self.qkv_stage.matmul_rotated_f16(mx.broadcast_to(x_rot, (5, 1, 2304)), 1)[:, 0:3072]
+        if self.qkv_out_rots[0] is not None:
+            q_raw = rht_out_3072_fast(q_raw, self.qkv_out_rots[0]) if q_raw.shape[-1] == 3072 else rht_apply_out(q_raw, self.qkv_out_rots[0])
+        rel_zero = mx.zeros((1, 384), dtype=mx.float32)
+        q, _ = q_rel_clip_fused(
+            q_raw, self.q_scale, rel_zero, self.rel_scale,
+            q_pos0, 1, False,
+            cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+            cfg.log_scaling_alpha, cfg.log_scaling_n_floor,
         )
+        return q[0]
 
     def forward_fast(
         self,
@@ -1543,6 +2163,8 @@ class PackedDecoderLayer:
         tree_spec: dict | None = None,
         qkv_w_cached: mx.array | None = None,
         o_w_cached: mx.array | None = None,
+        kv_slot: int | None = None,
+        kv_commit: bool = True,
     ) -> mx.array:
         """Ultra-fast fused Metal path for Inkling-2-Mini (B=1, h shape `[T, 2304]`)."""
         cfg = self.cfg
@@ -1599,7 +2221,7 @@ class PackedDecoderLayer:
             )  # [T, 8576]
             o_gate_raw = y_qkv[:, 5504:8576]
         if self.qkv_out_rots[4] is not None:
-            o_gate_raw = rht_apply_out(o_gate_raw, self.qkv_out_rots[4])
+            o_gate_raw = rht_out_3072_fast(o_gate_raw, self.qkv_out_rots[4]) if o_gate_raw.shape[-1] == 3072 else rht_apply_out(o_gate_raw, self.qkv_out_rots[4])
 
         # 3. Fused Q/Rel clip (+log_scale) + K/V conv/norm + unified FP16 KV append
         kp = cache.get_conv_prev(cache_slot, 0, 1024)
@@ -1620,13 +2242,13 @@ class PackedDecoderLayer:
                 v_raw = y_qkv[:, 4096:5120]
                 rel_raw = y_qkv[:, 5120:5504]
             if self.qkv_out_rots[0] is not None:
-                q_raw = rht_apply_out(q_raw, self.qkv_out_rots[0])
+                q_raw = rht_out_3072_fast(q_raw, self.qkv_out_rots[0]) if q_raw.shape[-1] == 3072 else rht_apply_out(q_raw, self.qkv_out_rots[0])
             if self.qkv_out_rots[1] is not None:
                 k_raw = rht_out_1024_fast(k_raw, self.qkv_out_rots[1]) if k_raw.shape[-1] == 1024 else rht_apply_out(k_raw, self.qkv_out_rots[1])
             if self.qkv_out_rots[2] is not None:
                 v_raw = rht_out_1024_fast(v_raw, self.qkv_out_rots[2]) if v_raw.shape[-1] == 1024 else rht_apply_out(v_raw, self.qkv_out_rots[2])
             if self.qkv_out_rots[3] is not None:
-                rel_raw = rht_apply_out(rel_raw, self.qkv_out_rots[3])
+                rel_raw = rht_out_384_fast(rel_raw, self.qkv_out_rots[3]) if rel_raw.shape[-1] == 384 else rht_apply_out(rel_raw, self.qkv_out_rots[3])
             q, rel_st = q_rel_clip_fused(
                 q_raw, self.q_scale, rel_raw, self.rel_scale,
                 q_pos0, T, self.is_sliding,
@@ -1645,20 +2267,70 @@ class PackedDecoderLayer:
             cache.set_conv_after(cache_slot, 0, kp, k_raw.reshape(1, T, 1024), new_kp)
             cache.set_conv_after(cache_slot, 1, vp, v_raw.reshape(1, T, 1024), new_vp)
 
-        KV_buf, kv_len, kv_start, kv_cap, kv_is_fp8, kv_q4_sc = cache.update_kv_f16(cache_slot, kv_f16, self.is_sliding)
-
-        # 4. Fused Sinks + GQA+RelPos Flash-Decoding / FlashAttention-2 SDPA (1 launch!)
-        attn_out = gqa_relpos_sinks_sdpa_fast(
-            q, KV_buf, rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
-            T, kv_len, kv_start, q_pos0, kv_cap, self.is_sliding,
-            tree_depth=tree_depth, tree_mask=tree_mask, kv_fp8=kv_is_fp8, kv_q4_scales=kv_q4_sc,
+        use_kv_slot = cache_slot if kv_slot is None else kv_slot
+        KV_buf, kv_len, kv_start, kv_cap, kv_is_fp8, kv_q4_sc = cache.update_kv_f16(
+            use_kv_slot, kv_f16, self.is_sliding, commit=kv_commit, layer_idx=self.layer_idx,
         )
+        eff_mode = "fp16" if self.is_sliding else cfg.global_kv_mode
+        if KV_buf is None and eff_mode == "k2v1" and cache.kv_q8_i8[use_kv_slot] is not None:
+            attn_out = gqa_k2v1_twotier_sdpa_fast(
+                q,
+                cache.kv_k_u8[use_kv_slot], cache.kv_k_sc[use_kv_slot],
+                cache.kv_v_u8[use_kv_slot], cache.kv_v_sc[use_kv_slot],
+                cache.kv_q8_i8[use_kv_slot], cache.kv_q8_sc[use_kv_slot],
+                rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
+                T, kv_len, kv_start, q_pos0, kv_cap,
+                tree_depth=tree_depth, tree_mask=tree_mask,
+                recent_exact=cache.recent_exact,
+            )
+        elif KV_buf is None and eff_mode == "k2v1_disk" and cache.kv_disk_lru[use_kv_slot] is not None:
+            dslot = cache.kv_disk_lru[use_kv_slot]
+            if T > 8 and tree_depth is None:
+                slab_sz = cache.prefill_slab
+                slab_outs = []
+                for s0 in range(0, kv_len, slab_sz):
+                    slen = min(slab_sz, kv_len - s0)
+                    si8, ssc = dslot.read_slab_mx(s0, slen)
+                    slab_outs.append(
+                        gqa_flash_sdpa_q8_slab(
+                            q, si8, ssc, rel_st, self.rel_proj_t_f16, T, slen, s0, q_pos0, slen,
+                        )
+                    )
+                attn_out = merge_q8_prefill_slabs(slab_outs, q_in, self.sink_w_f16, T)
+            else:
+                lru_kv, lru_sc, lru_pos, pos_to_lru, n_lru = dslot.get_mlx_lru()
+                attn_out = gqa_k2v1_lru_sdpa_fast(
+                    q,
+                    cache.kv_k_u8[use_kv_slot], cache.kv_k_sc[use_kv_slot],
+                    cache.kv_v_u8[use_kv_slot], cache.kv_v_sc[use_kv_slot],
+                    lru_kv, lru_sc, lru_pos, n_lru, pos_to_lru,
+                    rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
+                    T, kv_len, kv_start, q_pos0, kv_cap, dslot.lru_slots,
+                    tree_depth=tree_depth, tree_mask=tree_mask,
+                )
+        elif KV_buf is None and eff_mode == "q8" and cache.kv_q8_i8[use_kv_slot] is not None:
+            attn_out = gqa_relpos_sdpa_q8(
+                q, cache.kv_q8_i8[use_kv_slot], cache.kv_q8_sc[use_kv_slot],
+                rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
+                T, kv_len, kv_start, q_pos0, kv_cap,
+                tree_depth=tree_depth, tree_mask=tree_mask,
+            )
+        else:
+            kv_lm_spec = None if KV_buf is not None else cache.lm_spec(use_kv_slot)
+
+            # 4. Fused Sinks + GQA+RelPos Flash-Decoding / FlashAttention-2 SDPA (1 launch!)
+            attn_out = gqa_relpos_sinks_sdpa_fast(
+                q, KV_buf, rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
+                T, kv_len, kv_start, q_pos0, kv_cap, self.is_sliding,
+                tree_depth=tree_depth, tree_mask=tree_mask,
+                kv_fp8=kv_is_fp8, kv_q4_scales=kv_q4_sc, kv_lm_spec=kv_lm_spec,
+            )
 
         # 5. Fused Gate*Attn + RHT-3072 -> O projection -> Post-Attn ShortConv4 (+ Residual)
         o_rot = rht_in_3072_gated_fast(attn_out, o_gate_raw, self.o_stage.signs_in, out_dtype=mx.float16)
         o_out = self.o_stage.matmul_rotated_f16(o_rot, T, W_cached=o_w_cached)
         if self.o_out_rot is not None:
-            o_out = rht_apply_out(o_out, self.o_out_rot)
+            o_out = rht_out_2304_1d_fast(o_out, self.o_out_rot) if o_out.shape[-1] == 2304 else rht_apply_out(o_out, self.o_out_rot)
         pa_prev = cache.get_conv_prev(cache_slot, 2, 2304)
         if self.is_block_boundary:
             h_post, new_pa = short_conv4_res_fused(pa_prev, o_out, self.post_attn_conv_w, T, 2304, residual=None, tree_lag=tree_lag)
@@ -1690,6 +2362,8 @@ class PackedDecoderLayer:
         cache: Inkling2Cache,
         cache_slot: int,
         messages: tuple[mx.array, mx.array, mx.array, mx.array] | None = None,
+        kv_slot: int | None = None,
+        kv_commit: bool = True,
     ) -> mx.array:
         cfg = self.cfg
         B, T, H = hidden_states.shape
@@ -1736,7 +2410,9 @@ class PackedDecoderLayer:
         k = l2_clip(k_raw.reshape(B, T, cfg.num_key_value_heads, cfg.head_dim), cfg.qk_l2_clip_threshold).transpose(0, 2, 1, 3)
         v = unweighted_rms_norm(v_raw.reshape(B, T, cfg.num_key_value_heads, cfg.head_dim), cfg.rms_norm_eps).transpose(0, 2, 1, 3)
 
-        K_all, V_all = cache.update_kv(cache_slot, k, v, self.is_sliding)
+        K_all, V_all = cache.update_kv(
+            cache_slot if kv_slot is None else kv_slot, k, v, self.is_sliding, commit=kv_commit,
+        )
         kv_len = K_all.shape[2]
 
         rel_st = self.rel_lin(q_in).reshape(B, T, cfg.num_attention_heads, cfg.d_rel)
@@ -1791,12 +2467,23 @@ class PackedDecoderLayer:
 class Inkling2LoopPackedMLX:
     """Complete standalone Inkling-2-Mini text model running directly from packed artifacts on Apple Silicon."""
 
-    def __init__(self, packed_dir: str | Path, steering_override: str | Path | None = None):
+    def __init__(
+        self,
+        packed_dir: str | Path,
+        steering_override: str | Path | None = None,
+        *,
+        codec: str = "full",
+        tokenizer: Any | None = None,
+        global_kv_mode: str | None = None,
+    ):
         self.packed_dir = Path(packed_dir)
+        self.codec = resolve_codec(codec)
         self.cfg = Inkling2Config.from_json(self.packed_dir / "config.json")
+        if global_kv_mode is not None:
+            self.cfg.global_kv_mode = str(global_kv_mode).strip().lower()
+            self.cfg.__post_init__()
         self._fast = self.cfg.use_fast_metal
-        lut_npz = np.load(self.packed_dir / "luts.npz")
-        self.luts = {k: mx.array(lut_npz[k]) for k in lut_npz.files}
+        self.luts = load_luts(self.packed_dir)
         self.fast_luts = build_fast_luts(self.luts) if self._fast else None
 
         st_raw = mx.load(str(self.packed_dir / "steering.safetensors"))
@@ -1805,15 +2492,82 @@ class Inkling2LoopPackedMLX:
             st_raw.update(ov)
         self.st = st_raw
 
-        self.embed = PackedEmbed(self.packed_dir, self.luts, self.st["model.embed_tokens.embed_norm.weight"], self.cfg.rms_norm_eps)
+        self.split: SplitStore | None = SplitStore(self.packed_dir) if (self.packed_dir / "split.json").exists() else None
+        if self.split is not None:
+            self.embed = SplitInt8Embed(
+                self.packed_dir, self.split.manifest["embed"],
+                self.st["model.embed_tokens.embed_norm.weight"], self.cfg.rms_norm_eps,
+            )
+            l18_cfg = self.split.manifest.get("l18")
+            self.l18_memory: L18FlashMemory | None = (
+                L18FlashMemory(self.packed_dir, l18_cfg, self.cfg.hidden_size, store=self.split)
+                if l18_cfg is not None else None
+            )
+        else:
+            self.embed = PackedEmbed(self.packed_dir, self.luts, self.st["model.embed_tokens.embed_norm.weight"], self.cfg.rms_norm_eps)
+            self.l18_memory = None
         self.final_in_q = self.st["model.final_input.query"].astype(mx.float32)
         self.final_norm_w = self.st["model.norm.weight"].astype(mx.float32)
         self.message_in_q = self.st["model.message_input.query"].astype(mx.float32)
-        self.layers = [PackedDecoderLayer(i, self.cfg, self.packed_dir, self.luts, self.fast_luts, self.st) for i in range(self.cfg.num_hidden_layers)]
-        self.lm_head = PackedLMHead(self.packed_dir, self.luts, self.fast_luts, self.cfg.final_logit_softcapping, self.cfg.hidden_size)
+        self.layers = [
+            PackedDecoderLayer(i, self.cfg, self.packed_dir, self.luts, self.fast_luts, self.st, split=self.split)
+            for i in range(self.cfg.num_hidden_layers)
+        ]
+        self.lm_head = PackedLMHead(
+            self.packed_dir,
+            self.luts,
+            self.fast_luts,
+            self.cfg.final_logit_softcapping,
+            self.cfg.hidden_size,
+            codec=self.codec,
+            tokenizer=tokenizer,
+        )
+        self._active_router_mode: str = "he"
+        if self.split is not None and self.split.dual_routers is not None and self.split.router_mode_override == "effort0":
+            self.set_router_mode("effort0")
+
+    def set_router_mode(self, mode: str) -> None:
+        """Swap active split MoE routers in place (`"he"` vs `"effort0"`) with zero extra resident RAM."""
+        if self.split is None or self.split.dual_routers is None or mode == self._active_router_mode:
+            return
+        routers = self.split.load_routers_for_mode(mode, self.cfg.num_hidden_layers)
+        apply_delta = mode == "he"
+        to_eval: list[mx.array] = []
+        for i, layer in enumerate(self.layers):
+            layer.moe.set_router(
+                routers[f"model.layers.{i}.mlp.gate.weight"],
+                routers[f"model.layers.{i}.mlp.gate.e_score_correction_bias"],
+                apply_bias_delta=apply_delta,
+            )
+            to_eval.append(layer.moe.router_w)
+            to_eval.append(layer.moe.router_bias)
+        mx.eval(*to_eval)
+        self._active_router_mode = mode
+        self.split.active_router_mode = mode
+        self.split.stats["router_switches"] = int(self.split.stats["router_switches"]) + 1
+
+    def _sync_router_mode(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache) -> None:
+        if self.split is None or self.split.dual_routers is None:
+            return
+        if cache.seq_len == 0:
+            mode = self.split.detect_router_mode(input_ids)
+            cache.router_mode = mode
+        else:
+            mode = cache.router_mode or self._active_router_mode
+        self.set_router_mode(mode)
+
+    def _use_l18_memory(self) -> bool:
+        if self.l18_memory is None:
+            return False
+        if self.split is not None and self.split.bypass_l18_for_mode(self._active_router_mode):
+            return False
+        return True
 
     def make_cache(self) -> Inkling2Cache:
-        return Inkling2Cache(self.cfg)
+        c = Inkling2Cache(self.cfg)
+        if self.l18_memory is not None:
+            c.l18_state = L18State(self.cfg.hidden_size)
+        return c
 
     def _forward_core_fast(
         self,
@@ -1835,9 +2589,27 @@ class Inkling2LoopPackedMLX:
         tap_set = set(tap_visits)
         captured: dict[int, mx.array] = {}
         visit = 0
+        disk_lookahead = (cfg.global_kv_mode == "k2v1_disk") and (T <= 8)
+
+        def _maybe_disk_prefetch(target_phys: int, target_kv_slot: int, h_in: mx.array, b_cat, n_b: int, target_msgs=None) -> None:
+            dslot = cache.kv_disk_lru[target_kv_slot]
+            kv_len_t = cache.kv_len[target_kv_slot]
+            if dslot is None or kv_len_t <= dslot.lru_slots or cache.kv_k_u8[target_kv_slot] is None:
+                return
+            q_ap = self.layers[target_phys].approx_q_fast(h_in, b_cat, n_b, q_pos0, messages=target_msgs)
+            probs = k2_lookahead_prob_score_fast(
+                q_ap, cache.kv_k_u8[target_kv_slot], cache.kv_k_sc[target_kv_slot],
+                kv_len_t, cache.kv_cap[target_kv_slot],
+            )
+            k_sel = min(cache.prefetch_topk, kv_len_t)
+            top_mx = mx.argpartition(-probs, k_sel - 1)[:k_sel] if k_sel < kv_len_t else mx.arange(kv_len_t, dtype=mx.uint32)
+            mx.eval(top_mx)
+            dslot.start_prefetch(np.asarray(top_mx, dtype=np.int32), cur_len=kv_len_t)
 
         # 1. Pre-loop layers (L0..5)
         for i in range(cfg.loop_start):
+            if disk_lookahead and i + 2 < cfg.loop_start and not self.layers[i + 2].is_sliding:
+                _maybe_disk_prefetch(i + 2, i + 2, h, blocks_cat, n_blocks)
             if visit in tap_set:
                 captured[visit] = h
             L = self.layers[i]
@@ -1854,12 +2626,18 @@ class Inkling2LoopPackedMLX:
         pre_loop_blocks = blocks_cat
         num_pre = n_blocks
 
-        # For T >= 64 prefill, reuse dequantized FP16 QKV & O weights across the 3 loop passes of L6..17
-        cache_loop_w = (T >= 64) and (cfg.loop_passes > 1)
+        # On Metal 4 (M5 MPP), keep fused dense_stage_matmul_evolved active through T <= 32 instead of dequantizing FP16 weights
+        cache_loop_w = (T >= (64 if _has_mpp() else 16)) and (cfg.loop_passes > 1)
         loop_w_cache: dict[int, tuple[mx.array, mx.array]] = {}
+        num_loop = cfg.loop_end - cfg.loop_start
+        share_loop_kv = cfg.shared_loop_kv and (cfg.loop_passes > 1)
+        final_loop_offset = cfg.num_hidden_layers + (cfg.loop_passes - 2) * num_loop - cfg.loop_start
 
         # 2. Pass 0 over loop layers (L6..17)
         for i in range(cfg.loop_start, cfg.loop_end):
+            if disk_lookahead and i + 2 < cfg.loop_end and not self.layers[i + 2].is_sliding:
+                t_slot = (i + 2 + final_loop_offset) if share_loop_kv else (i + 2)
+                _maybe_disk_prefetch(i + 2, t_slot, h, blocks_cat, n_blocks)
             if visit in tap_set:
                 captured[visit] = h
             L = self.layers[i]
@@ -1869,7 +2647,12 @@ class Inkling2LoopPackedMLX:
                 loop_w_cache[i] = (wq_c, wo_c)
             else:
                 wq_c = wo_c = None
-            new_h = L.forward_fast(h, blocks_cat, n_blocks, q_pos0, T, cache, i, messages=None, tree_spec=tree_spec, qkv_w_cached=wq_c, o_w_cached=wo_c)
+            sh = share_loop_kv and (not L.is_sliding)
+            new_h = L.forward_fast(
+                h, blocks_cat, n_blocks, q_pos0, T, cache, i, messages=None, tree_spec=tree_spec,
+                qkv_w_cached=wq_c, o_w_cached=wo_c,
+                kv_slot=(i + final_loop_offset) if sh else None, kv_commit=not sh,
+            )
             if L.is_block_boundary:
                 blocks_cat = h[None, :, :] if n_blocks == 0 else mx.concatenate([blocks_cat, h[None, :, :]], axis=0)
                 n_blocks += 1
@@ -1879,7 +2662,6 @@ class Inkling2LoopPackedMLX:
                 mx.async_eval(h)
 
         # 3. Passes 1..loop_passes-1 over loop layers with cross-pass messages
-        num_loop = cfg.loop_end - cfg.loop_start
         for loop_idx in range(1, cfg.loop_passes):
             prev_n = n_blocks - (num_pre + 1)
             prev_blocks = blocks_cat[num_pre + 1 :] if prev_n > 0 else None
@@ -1888,13 +2670,23 @@ class Inkling2LoopPackedMLX:
             blocks_cat = pre_loop_blocks
             n_blocks = num_pre
             cache_offset = cfg.num_hidden_layers + (loop_idx - 1) * num_loop - cfg.loop_start
+            is_last_pass = loop_idx == (cfg.loop_passes - 1)
             for loop_layer_idx, i in enumerate(range(cfg.loop_start, cfg.loop_end)):
+                if disk_lookahead and i + 2 < cfg.loop_end and not self.layers[i + 2].is_sliding:
+                    t_slot = (i + 2 + final_loop_offset) if (share_loop_kv and not is_last_pass) else (i + 2 + cache_offset)
+                    t_msgs = block_attn_res_fused(self.message_in_q[loop_layer_idx + 2], prev_blocks, prev_n, prev_h)
+                    _maybe_disk_prefetch(i + 2, t_slot, h, blocks_cat, n_blocks, target_msgs=t_msgs)
                 if visit in tap_set:
                     captured[visit] = h
                 L = self.layers[i]
                 msgs = block_attn_res_fused(self.message_in_q[loop_layer_idx], prev_blocks, prev_n, prev_h)  # [4, T, 2304]
                 wq_c, wo_c = loop_w_cache[i] if cache_loop_w else (None, None)
-                new_h = L.forward_fast(h, blocks_cat, n_blocks, q_pos0, T, cache, i + cache_offset, messages=msgs, tree_spec=tree_spec, qkv_w_cached=wq_c, o_w_cached=wo_c)
+                sh = share_loop_kv and (not L.is_sliding) and (not is_last_pass)
+                new_h = L.forward_fast(
+                    h, blocks_cat, n_blocks, q_pos0, T, cache, i + cache_offset, messages=msgs, tree_spec=tree_spec,
+                    qkv_w_cached=wq_c, o_w_cached=wo_c,
+                    kv_slot=(i + final_loop_offset) if sh else None, kv_commit=not sh,
+                )
                 if L.is_block_boundary:
                     blocks_cat = h[None, :, :] if n_blocks == 0 else mx.concatenate([blocks_cat, h[None, :, :]], axis=0)
                     n_blocks += 1
@@ -1907,10 +2699,14 @@ class Inkling2LoopPackedMLX:
 
         # 4. Post-loop layers (L18..23)
         for i in range(cfg.loop_end, cfg.num_hidden_layers):
+            if disk_lookahead and i + 2 < cfg.num_hidden_layers and not self.layers[i + 2].is_sliding:
+                _maybe_disk_prefetch(i + 2, i + 2, h, blocks_cat, n_blocks)
             if visit in tap_set:
                 captured[visit] = h
             L = self.layers[i]
             new_h = L.forward_fast(h, blocks_cat, n_blocks, q_pos0, T, cache, i, messages=None, tree_spec=tree_spec)
+            if self._use_l18_memory() and i == self.l18_memory.layer_idx:
+                new_h = self.l18_memory(new_h, input_ids, cache)
             if L.is_block_boundary:
                 blocks_cat = h[None, :, :] if n_blocks == 0 else mx.concatenate([blocks_cat, h[None, :, :]], axis=0)
                 n_blocks += 1
@@ -1962,6 +2758,7 @@ class Inkling2LoopPackedMLX:
     ):
         if cache is None:
             cache = self.make_cache()
+        self._sync_router_mode(input_ids, cache)
         if self._fast:
             return self._forward_core_fast(input_ids, cache, all_logits=all_logits, argmax_only=argmax_only, ordered_only=ordered_only, tap_visits=tap_visits, tree_spec=tree_spec, skip_logits=skip_logits)
         cfg = self.cfg
@@ -1987,29 +2784,40 @@ class Inkling2LoopPackedMLX:
         pre_loop_blocks = list(block_states)
         num_pre = len(pre_loop_blocks)
 
+        num_loop = cfg.loop_end - cfg.loop_start
+        share_loop_kv = cfg.shared_loop_kv and (cfg.loop_passes > 1)
+        final_loop_offset = cfg.num_hidden_layers + (cfg.loop_passes - 2) * num_loop - cfg.loop_start
         for i in range(cfg.loop_start, cfg.loop_end):
             if visit in tap_set:
                 captured[visit] = h[0].astype(mx.float32)
             L = self.layers[i]
-            new_h = L(h, block_states, position_ids, cache, i, messages=None)
+            sh = share_loop_kv and (not L.is_sliding)
+            new_h = L(
+                h, block_states, position_ids, cache, i, messages=None,
+                kv_slot=(i + final_loop_offset) if sh else None, kv_commit=not sh,
+            )
             if L.is_block_boundary:
                 block_states = block_states + [h.astype(mx.float32)]
             h = new_h
             visit += 1
 
-        num_loop = cfg.loop_end - cfg.loop_start
         for loop_idx in range(1, cfg.loop_passes):
             prev_blocks = block_states[num_pre + 1 :]
             prev_h = h
             h = pre_loop_h
             block_states = list(pre_loop_blocks)
             cache_offset = cfg.num_hidden_layers + (loop_idx - 1) * num_loop - cfg.loop_start
+            is_last_pass = loop_idx == (cfg.loop_passes - 1)
             for loop_layer_idx, i in enumerate(range(cfg.loop_start, cfg.loop_end)):
                 if visit in tap_set:
                     captured[visit] = h[0].astype(mx.float32)
                 L = self.layers[i]
                 msgs = block_attn_res(self.message_in_q[loop_layer_idx], prev_blocks, prev_h)
-                new_h = L(h, block_states, position_ids, cache, i + cache_offset, messages=msgs)
+                sh = share_loop_kv and (not L.is_sliding) and (not is_last_pass)
+                new_h = L(
+                    h, block_states, position_ids, cache, i + cache_offset, messages=msgs,
+                    kv_slot=(i + final_loop_offset) if sh else None, kv_commit=not sh,
+                )
                 if L.is_block_boundary:
                     block_states = block_states + [h.astype(mx.float32)]
                 h = new_h
@@ -2020,6 +2828,8 @@ class Inkling2LoopPackedMLX:
                 captured[visit] = h[0].astype(mx.float32)
             L = self.layers[i]
             new_h = L(h, block_states, position_ids, cache, i, messages=None)
+            if self._use_l18_memory() and i == self.l18_memory.layer_idx:
+                new_h = self.l18_memory(new_h, input_ids, cache)
             if L.is_block_boundary:
                 block_states = block_states + [h.astype(mx.float32)]
             h = new_h
@@ -2091,11 +2901,23 @@ class Inkling2MLXModel:
         return logits
 
 
-def load_inkling(packed_dir: str | Path, steering_override: str | Path | None = None):
+def load_inkling(
+    packed_dir: str | Path,
+    steering_override: str | Path | None = None,
+    *,
+    codec: str = "full",
+    global_kv_mode: str | None = None,
+):
     """Load packed Inkling-2-Mini as an `(mlx_lm-compatible model, tokenizer)` pair."""
     from mlx_lm.utils import load_tokenizer
 
     path = Path(packed_dir)
-    inner = Inkling2LoopPackedMLX(path, steering_override=steering_override)
     tok = load_tokenizer(path)
+    inner = Inkling2LoopPackedMLX(
+        path,
+        steering_override=steering_override,
+        codec=codec,
+        tokenizer=getattr(tok, "_tokenizer", tok),
+        global_kv_mode=global_kv_mode,
+    )
     return Inkling2MLXModel(inner), tok

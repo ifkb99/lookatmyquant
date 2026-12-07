@@ -76,7 +76,9 @@ class Tuning:
 
 # The values measured on an RTX A4500 before this module existed; the fallback for unknown kinds.
 DEFAULT_GEMV = {
-    "single:ht": [64, 8, 4, 2], "single:rt": [32, 16, 4, 2], "single:lm6": [32, 16, 4, 2], "single:lm8": [16, 32, 4, 2],
+    "single:ht": [64, 8, 4, 2], "single:rt": [32, 16, 4, 2],
+    "single:lm4": [32, 16, 4, 2], "single:lm5": [32, 16, 4, 2],
+    "single:lm6": [32, 16, 4, 2], "single:lm8": [16, 32, 4, 2],
     "single:nvfp4": [64, 8, 4, 2], "moe": [64, 8, 4, 2], "dense": [32, 8, 4, 2],
 }
 

@@ -3,7 +3,8 @@
 Supports all packed formats (`opgraph-packed-1` via `artifact.json`, including
 Qwen3.5-4B and Qwen3.8-27B with or without a DSpine drafter, `inkling2-packed`
 via `manifest.json` for Inkling-2-Mini 3.9GB–12.8GB with or without a 4-bit
-DSpark drafter, and `lamq.json` exports such as Gemma 4 E2B) from either a
+DSpark drafter, `turbo4-packed-1` via `manifest.json` for 4-bit speculative
+Qwen3.5-4B Turbo4, and `lamq.json` exports such as Gemma 4 E2B) from either a
 local directory or a Hugging Face repository ID.
 
 Drop-in `mlx_lm` integration:
@@ -28,6 +29,7 @@ Unified runtime with optional speculative decoding and streaming:
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -85,12 +87,17 @@ def detect_format(path: str | Path) -> str:
         return "opgraph-packed-1"
     if (directory / "manifest.json").exists():
         manifest = json.loads((directory / "manifest.json").read_text())
-        if str(manifest.get("format", "")).startswith("inkling2-packed"):
+        mfmt = str(manifest.get("format", ""))
+        if mfmt.startswith("inkling2-packed"):
             return "inkling2-packed"
+        if mfmt.startswith("turbo4-packed"):
+            return "turbo4-packed-1"
+        if mfmt.startswith("qwen4-packed"):
+            return "qwen4-packed-1"
     if (directory / "lamq.json").exists():
         return "lamq"
     raise FileNotFoundError(
-        f"no artifact.json, manifest.json (inkling2-packed), or lamq.json found in {directory}"
+        f"no artifact.json, manifest.json (inkling2-packed, turbo4-packed-1, or qwen4-packed-1), or lamq.json found in {directory}"
     )
 
 
@@ -131,6 +138,45 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
         info["steering_tensors"] = manifest.get("steering_tensors")
         info["luts"] = manifest.get("luts")
         info["separate_lm_head"] = True
+        if (directory / "split.json").exists():
+            sp = json.loads((directory / "split.json").read_text())
+            info["split_format"] = sp.get("format")
+            info["kept_experts"] = sp.get("kept_experts")
+            info["cold_experts"] = sp.get("cold_experts")
+            info["kept_bytes"] = sp.get("kept_bytes")
+            info["cold_bytes"] = sp.get("cold_bytes")
+            info["has_l18_memory"] = sp.get("l18") is not None
+            info["has_dual_routers"] = sp.get("dual_routers") is not None
+    elif fmt == "turbo4-packed-1":
+        manifest = json.loads((directory / "manifest.json").read_text())
+        info["manifest_format"] = manifest.get("format")
+        info["base_model"] = manifest.get("base_model")
+        info["bits_per_weight"] = manifest.get("bits_per_weight")
+        info["packed_bytes"] = sum(
+            f.stat().st_size
+            for f in directory.iterdir()
+            if f.is_file() and f.name != "README.md"
+        )
+        info["mtp_drafters"] = sorted(manifest.get("mtp_drafters", {}).keys())
+        info["default_mtp_mlx"] = manifest.get("default_mtp_mlx")
+        info["default_mtp_cuda"] = manifest.get("default_mtp_cuda")
+        info["default_mode_mlx"] = manifest.get("default_mode_mlx")
+        info["default_mode_cuda"] = manifest.get("default_mode_cuda")
+        info["separate_lm_head"] = True
+    elif fmt == "qwen4-packed-1":
+        manifest = json.loads((directory / "manifest.json").read_text())
+        info["manifest_format"] = manifest.get("format")
+        info["packed_bytes"] = sum(
+            f.stat().st_size
+            for f in directory.iterdir()
+            if f.is_file() and f.name != "README.md"
+        )
+        info["ram_weights_gb"] = manifest.get("ram_weights_gb")
+        info["flash_tables_gb"] = manifest.get("flash_tables_gb")
+        info["total_weights_gb"] = manifest.get("total_weights_gb")
+        info["router_modes"] = manifest.get("router_modes")
+        info["default_router_mode"] = manifest.get("default_router_mode")
+        info["separate_lm_head"] = True
     else:
         meta = json.loads((directory / "lamq.json").read_text())
         weights = directory / "model.safetensors"
@@ -147,6 +193,10 @@ def load(
     kind: str | None = None,
     fuse: bool | None = None,
     fastpath: bool = True,
+    codec: str = "full",
+    global_kv: str | None = None,
+    router_mode: str | None = None,
+    ple_ram_mb: float = 0.0,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
     directory = resolve_path(path_or_repo)
@@ -159,7 +209,22 @@ def load(
     if fmt == "inkling2-packed":
         from .inkling import load_inkling
 
-        return load_inkling(directory)
+        return load_inkling(directory, codec=codec, global_kv_mode=global_kv)
+
+    if fmt == "turbo4-packed-1":
+        from .turbo4 import load_turbo4
+
+        return load_turbo4(directory, verify=verify)
+
+    if fmt == "qwen4-packed-1":
+        from .qwen4 import load_qwen4
+
+        return load_qwen4(
+            directory,
+            kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
+            router_mode=router_mode,
+            ple_ram_mb=float(ple_ram_mb or 0.0),
+        )
 
     from . import model as lamq_model
 
@@ -179,11 +244,18 @@ def load(
 
 
 def _eos_ids(tokenizer) -> set[int]:
+    out: set[int] = set()
     ids = getattr(tokenizer, "eos_token_ids", None)
-    if ids:
-        return {int(x) for x in ids}
+    if isinstance(ids, int):
+        out.add(int(ids))
+    elif ids:
+        out.update(int(x) for x in ids)
     single = getattr(tokenizer, "eos_token_id", None)
-    return {int(single)} if single is not None else set()
+    if isinstance(single, int):
+        out.add(int(single))
+    elif single:
+        out.update(int(x) for x in single)
+    return out
 
 
 def _unwrap_ids(encoded) -> list[int]:
@@ -203,11 +275,12 @@ def encode_messages(
     """Format chat messages with the tokenizer's chat template into token IDs."""
     tpl = getattr(tokenizer, "chat_template", "") or ""
     if "reasoning_effort" in tpl:
+        off_eff = "off" if ("'off'" in tpl and "'none'" not in tpl) else "none"
         encoded = tokenizer.apply_chat_template(
             list(messages),
             tokenize=True,
             add_generation_prompt=True,
-            reasoning_effort="low" if thinking else "none",
+            reasoning_effort="low" if thinking else off_eff,
         )
     else:
         try:
@@ -320,10 +393,27 @@ class Runtime:
         drafter_int8: bool = True,
         select: bool = False,
         full_vocab: bool = False,
+        codec: str = "full",
+        global_kv: str | None = None,
+        router_mode: str | None = None,
+        ple_ram_mb: float = 0.0,
     ) -> Runtime:
-        """Load a quantized model and, optionally, a paired DSpine drafter."""
+        """Load a quantized model and, optionally, a paired drafter."""
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
+        if fmt == "turbo4-packed-1":
+            from .turbo4 import load_turbo4
+
+            mtp_var = str(drafter) if drafter is not None else "auto"
+            m, tok = load_turbo4(model_path, verify=verify, mtp_variant=mtp_var)
+            return cls(
+                m,
+                tok,
+                drafter=m.mtp_variant if m.mtp is not None else None,
+                model_path=model_path,
+                format_name=fmt,
+            )
+
         if drafter is None:
             m, tok = load(
                 model_path,
@@ -331,6 +421,10 @@ class Runtime:
                 kind=kind,
                 fuse=fuse,
                 fastpath=fastpath,
+                codec=codec,
+                global_kv=global_kv,
+                router_mode=router_mode,
+                ple_ram_mb=ple_ram_mb,
             )
             return cls(m, tok, model_path=model_path, format_name=fmt)
 
@@ -338,7 +432,7 @@ class Runtime:
             from .inkling import DSparkDrafterMLX, load_inkling, resolve_drafter_files
 
             drafter_path = resolve_path(drafter)
-            m, tok = load_inkling(model_path)
+            m, tok = load_inkling(model_path, codec=codec, global_kv_mode=global_kv)
             w_path, cfg_path = resolve_drafter_files(
                 drafter_path, fallback_config=model_path / "config.json"
             )
@@ -352,9 +446,29 @@ class Runtime:
                 format_name=fmt,
             )
 
+        if fmt == "qwen4-packed-1":
+            from .qwen4 import Qwen4DrafterMLX, load_qwen4
+
+            drafter_path = resolve_path(drafter)
+            m, tok = load_qwen4(
+                model_path,
+                kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
+                router_mode=router_mode,
+                ple_ram_mb=float(ple_ram_mb or 0.0),
+            )
+            draft = Qwen4DrafterMLX(drafter_path)
+            return cls(
+                m,
+                tok,
+                drafter=draft,
+                model_path=model_path,
+                drafter_path=drafter_path,
+                format_name=fmt,
+            )
+
         if fmt != "opgraph-packed-1":
             raise ValueError(
-                f"speculative drafting requires an opgraph-packed-1 or inkling2-packed model, got {fmt}"
+                f"speculative drafting requires an opgraph-packed-1, inkling2-packed, or qwen4-packed-1 model, got {fmt}"
             )
         import mlx.core as mx
 
@@ -434,6 +548,146 @@ class Runtime:
             return
 
         eos = _eos_ids(self.tokenizer)
+        if self.format == "turbo4-packed-1":
+            from .turbo4 import stream_turbo4
+
+            cfg_eos = None
+            if self.model_path is not None and (self.model_path / "config.json").exists():
+                cfg_json = json.loads((self.model_path / "config.json").read_text())
+                cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
+            if isinstance(cfg_eos, int):
+                eos = set(eos) | {cfg_eos}
+            elif isinstance(cfg_eos, list):
+                eos = set(eos) | {int(x) for x in cfg_eos}
+
+            decoder = _IncrementalDecoder(self.tokenizer)
+            stats: dict[str, Any] = {}
+            emitted_total = 0
+            stopped = False
+            t_start = time.perf_counter()
+            gen_t4 = stream_turbo4(
+                self.model,
+                ids,
+                max_tokens=max_tokens,
+                eos_ids=eos,
+                mode=mode,
+                use_drafter=use_drafter and adaptive,
+                temp=temp,
+                top_p=top_p,
+                stats_out=stats,
+            )
+            try:
+                for raw_chunk in gen_t4:
+                    kept: list[int] = []
+                    for tid in raw_chunk:
+                        tid = int(tid)
+                        if tid in eos:
+                            stopped = True
+                            break
+                        kept.append(tid)
+                    emitted_total += len(kept)
+                    text = decoder.push(kept)
+                    if kept or text:
+                        yield Chunk(
+                            text=text,
+                            token_ids=kept,
+                            prompt_tokens=len(ids),
+                            generation_tokens=emitted_total,
+                        )
+                    if stopped:
+                        break
+            finally:
+                gen_t4.close()
+            tail = decoder.finalize()
+            prompt_s = float(stats.get("prompt_s", 0.0))
+            rounds_s = float(stats.get("rounds_s", 0.0))
+            if rounds_s <= 0.0:
+                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
+            dec_toks = int(stats.get("decode_tokens", max(0, emitted_total - 1)))
+            yield Chunk(
+                text=tail,
+                token_ids=[],
+                finish_reason="stop" if stopped else "length",
+                prompt_tokens=len(ids),
+                generation_tokens=emitted_total,
+                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
+                generation_tps=(dec_toks / rounds_s) if (dec_toks > 0 and rounds_s > 0) else 0.0,
+                tokens_per_check=stats.get("tokens_per_check"),
+                stats=stats,
+            )
+            return
+
+        if self.format == "qwen4-packed-1":
+            from .qwen4 import stream_qwen4
+
+            if self.model_path is not None:
+                for fname in ("config.json", "generation_config.json"):
+                    fpath = self.model_path / fname
+                    if fpath.exists():
+                        cfg_json = json.loads(fpath.read_text())
+                        cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
+                        if isinstance(cfg_eos, int):
+                            eos = set(eos) | {cfg_eos}
+                        elif isinstance(cfg_eos, list):
+                            eos = set(eos) | {int(x) for x in cfg_eos}
+
+            decoder = _IncrementalDecoder(self.tokenizer)
+            stats: dict[str, Any] = {}
+            emitted_total = 0
+            stopped = False
+            t_start = time.perf_counter()
+            gen_q4 = stream_qwen4(
+                self.model,
+                ids,
+                max_tokens=max_tokens,
+                temp=temp,
+                top_p=top_p,
+                eos_ids=eos,
+                drafter=self.drafter if use_drafter else None,
+                stats_out=stats,
+                prefill_chunk=prefill_chunk,
+            )
+            try:
+                for raw_chunk in gen_q4:
+                    kept: list[int] = []
+                    for tid in raw_chunk:
+                        tid = int(tid)
+                        if tid in eos:
+                            stopped = True
+                            break
+                        kept.append(tid)
+                    emitted_total += len(kept)
+                    text = decoder.push(kept)
+                    if kept or text:
+                        yield Chunk(
+                            text=text,
+                            token_ids=kept,
+                            prompt_tokens=len(ids),
+                            generation_tokens=emitted_total,
+                        )
+                    if stopped:
+                        break
+            finally:
+                gen_q4.close()
+            tail = decoder.finalize()
+            prompt_s = float(stats.get("prompt_s", 0.0))
+            rounds_s = float(stats.get("rounds_s", 0.0))
+            if rounds_s <= 0.0:
+                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
+            dec_toks = int(stats.get("decode_tokens", max(0, emitted_total - 1)))
+            yield Chunk(
+                text=tail,
+                token_ids=[],
+                finish_reason="stop" if stopped else "length",
+                prompt_tokens=len(ids),
+                generation_tokens=emitted_total,
+                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
+                generation_tps=(dec_toks / rounds_s) if (dec_toks > 0 and rounds_s > 0) else 0.0,
+                tokens_per_check=stats.get("tokens_per_check"),
+                stats=stats,
+            )
+            return
+
         if self.format == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial
 

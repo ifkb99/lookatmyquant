@@ -98,26 +98,64 @@ class FastPackedLinear(nn.Module):
 
 
 class FastPackedLMHead(nn.Module):
-    def __init__(self, packed_dir: Path, luts: dict[str, torch.Tensor], device, hidden: int = 2304):
+    def __init__(
+        self,
+        packed_dir: Path,
+        luts: dict[str, torch.Tensor],
+        device,
+        hidden: int = 2304,
+        *,
+        keep_mask: np.ndarray | None = None,
+    ):
         super().__init__()
         meta = json.loads((packed_dir / "head_meta.json").read_text())
         npz = np.load(packed_dir / "head_packed.npz")
+        order_full = np.asarray(npz["order"], dtype=np.int64)
+        self.vocab_size = int(len(order_full))
+        km = np.asarray(keep_mask, dtype=np.bool_) if keep_mask is not None else None
+        order_kept = order_full[km] if km is not None else order_full
+        self.active_vocab_size = int(len(order_kept))
+        self.keep_mask_np = km
+
         self.mats, self.signs = [], []
+        row_off = 0
         for bm in meta:
-            kb, rows, fmt = bm["kb"], int(bm["rows"]), bm["opt"]
-            codes = _t(npz[f"b{kb}_codes"], device)
-            scales = _t(npz[f"b{kb}_scales"], device).reshape(1, rows)
+            kb, b_rows, fmt = bm["kb"], int(bm["rows"]), bm["opt"]
+            raw_codes = npz[f"b{kb}_codes"]
+            raw_scales = npz[f"b{kb}_scales"]
+            if km is not None:
+                km_b = km[row_off : row_off + b_rows]
+                row_off += b_rows
+                rows = int(km_b.sum())
+                if rows == 0:
+                    continue
+                codes_np = np.ascontiguousarray(raw_codes.reshape(b_rows, -1)[km_b])
+                if fmt.startswith("lm"):
+                    codes_np = codes_np.reshape(-1)
+                scales_np = np.ascontiguousarray(raw_scales.reshape(b_rows)[km_b])
+            else:
+                row_off += b_rows
+                rows = b_rows
+                codes_np = raw_codes
+                scales_np = raw_scales
+            codes = _t(codes_np, device)
+            scales = _t(scales_np, device).reshape(1, rows)
             if fmt.startswith("lm"):
                 mat = _Mat(fmt, rows, hidden, codes, scales, levels=_t(npz[f"b{kb}_levels"].astype(np.float32), device))
             else:
                 mat = _Mat(fmt, rows, hidden, codes.reshape(1, rows, -1), scales, lut=luts[fmt])
             self.mats.append(mat)
             self.signs.append(_signs(npz[f"b{kb}_signs_in"], device))
-        order = torch.from_numpy(np.asarray(npz["order"], dtype=np.int64)).to(device)
-        self.inv_order = torch.empty_like(order)
-        self.inv_order[order] = torch.arange(len(order), device=device)
+        self.order = torch.from_numpy(order_kept).to(device)
+        inv = np.full(self.vocab_size, self.active_vocab_size, dtype=np.int64)
+        inv[order_kept] = np.arange(self.active_vocab_size, dtype=np.int64)
+        self.inv_order = torch.from_numpy(inv).to(device)
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         x = h.reshape(-1, h.shape[-1])
         parts = [mat(rht_in(x, s)) for mat, s in zip(self.mats, self.signs)]
-        return torch.cat(parts, dim=-1)[:, self.inv_order].reshape(*h.shape[:-1], -1)
+        cat = torch.cat(parts, dim=-1)
+        if self.active_vocab_size < self.vocab_size:
+            neg_inf = torch.full((cat.shape[0], 1), float("-inf"), dtype=cat.dtype, device=cat.device)
+            cat = torch.cat([cat, neg_inf], dim=-1)
+        return cat[:, self.inv_order].reshape(*h.shape[:-1], -1)

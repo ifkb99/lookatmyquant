@@ -19,7 +19,16 @@ DRAFTER_WEIGHTS = {
     "5.4GB": "mtp_4bit_5p4gb_v2.safetensors",
     "8.9GB": "mtp_4bit_8p9gb_v2.safetensors",
 }
-MODEL_FILES = ("*.json", "*.npz", "steering.safetensors", "*.jinja", "tokenizer*", "vocab.*", "merges.txt")
+MODEL_FILES = (
+    "*.json",
+    "*.npz",
+    "*.safetensors",
+    "*.bin",
+    "*.jinja",
+    "tokenizer*",
+    "vocab.*",
+    "merges.txt",
+)
 
 
 @lru_cache(maxsize=128)
