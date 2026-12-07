@@ -94,7 +94,7 @@ __device__ __forceinline__ void rot_row(const float* __restrict__ xr, const floa
         w = (i & h) ? o - w : w + o;
     }
     if constexpr (RA > 32) {
-        float* Wsm = V + RA * (RB + 1);    // [RA] (RJT = 1)
+        float* Wsm = V + RA * (RB + 1) + jl * RA;  // [RJT][RA]: one slice a column (RA = 64: four columns a block)
         #pragma unroll
         for (int h = 32; h < RA; h <<= 1) {
             Wsm[i] = w;
@@ -153,7 +153,7 @@ class Rotation:
                     bits[j, k // 32] |= np.uint32(1 << (k % 32))
         self.bneg = torch.tensor(bits.view(np.int32), device=device)
         self.n, self.out, self.grid_y, self.scale = n, out, jb, 1.0 / math.sqrt(n)
-        self.smem = 4 * (a * (b + 1) + a)
+        self.smem = 4 * (a * (b + 1) + a * jt)  # V, and the cross-warp transform's scratch for each column
         self.pro, self.epi = pro, epi
         self.a, self.b, self.jt, self.nbw = a, b, jt, nbw
         defs = (f"#define A {a}\n#define B {b}\n#define JT {jt}\n#define NBW {nbw}\n#define OUT {int(out)}\n"

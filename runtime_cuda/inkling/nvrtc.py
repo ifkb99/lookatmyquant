@@ -18,10 +18,18 @@ import torch
 _libs: dict[str, ctypes.CDLL] = {}
 
 
+_DEFAULT = ["1"]
+
+
+def set_default(on: bool) -> None:
+    """The setting when `LAMQ_CUDA_C` is unset: an engine whose shapes the kernels were not tuned for turns them off."""
+    _DEFAULT[0] = "1" if on else "0"
+
+
 def enabled() -> bool:
-    """The CUDA C kernels are on unless `LAMQ_CUDA_C=0` (this fork's default, tuned on RTX A4500s; upstream runs
-    Triton only)."""
-    return os.environ.get("LAMQ_CUDA_C", "1") not in ("", "0")
+    """The CUDA C kernels are on unless `LAMQ_CUDA_C=0` (this fork's default, tuned on RTX A4500s for Inkling; upstream
+    runs Triton only). Qwen4 defaults to off (`set_default`): measured slower there."""
+    return os.environ.get("LAMQ_CUDA_C", _DEFAULT[0]) not in ("", "0")
 
 
 _modules: dict[tuple, tuple] = {}  # (source, device index, options) -> (module, cubin): one compile each

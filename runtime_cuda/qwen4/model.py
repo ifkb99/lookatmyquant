@@ -61,6 +61,57 @@ from .triton_kernels import (
 )
 
 
+class AbliterationEdit:
+    """An output-side model edit (`qwen4_abliteration.py`): per layer `y += U M U^T y` on the attention output, the
+    shared expert's down projection and the routed-expert sum, and per-row logit scales. Loaded from
+    `abliteration.safetensors` in the packed directory, or the file `LAMQ_QWEN4_EDIT` names (`LAMQ_QWEN4_EDIT=0`: off)."""
+
+    FORMAT = "qwen4-abliteration-1"
+
+    def __init__(self, path: Path, hidden: int, device: torch.device):
+        from safetensors import safe_open
+
+        with safe_open(str(path), "pt") as f:
+            meta = f.metadata() or {}
+            t = {k: f.get_tensor(k) for k in f.keys()}
+        if meta.get("format") != self.FORMAT or int(meta.get("hidden_size", hidden)) != hidden:
+            raise ValueError(f"{path}: not a {self.FORMAT} edit for hidden size {hidden}")
+        self.path, self.meta = path, meta
+        self.layers: dict[int, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
+        for k in t:
+            if k.startswith("layer.") and k.endswith(".U"):
+                li = int(k.split(".")[1])
+                U = t[k].float()
+                self.layers[li] = {
+                    m.split("_", 1)[1]: ((U @ t[f"layer.{li}.{m}"].float().T).to(device).contiguous(), U.T.contiguous().to(device))
+                    for m in ("M_attn", "M_shared", "M_moe") if f"layer.{li}.{m}" in t
+                }
+        self.head_rows = t["head.rows"].to(device=device, dtype=torch.long) if "head.rows" in t else None
+        self.head_scale = t["head.scale"].to(device=device, dtype=torch.float32) if "head.scale" in t else None
+
+    @classmethod
+    def find(cls, packed_dir: Path, hidden: int, device: torch.device) -> "AbliterationEdit | None":
+        import os
+
+        env = os.environ.get("LAMQ_QWEN4_EDIT")
+        if env == "0":
+            return None
+        path = Path(env).expanduser() if env else packed_dir / "abliteration.safetensors"
+        if not path.exists():
+            if env:
+                raise FileNotFoundError(f"LAMQ_QWEN4_EDIT: {path} does not exist")
+            return None
+        return cls(path, hidden, device)
+
+
+def _apply_out_edit(y: torch.Tensor, ed: tuple[torch.Tensor, torch.Tensor] | None) -> torch.Tensor:
+    """`y + U M U^T y` along the last dimension, `ed` = (U M^T, U^T); computed in float32."""
+    if ed is None:
+        return y
+    yf = y.float()
+    return (yf + (yf @ ed[0]) @ ed[1]).to(y.dtype)
+
+
 def _fast_rht_in(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     """Warp-shuffle CUDA FWHT on GPU; bit-exact PyTorch fallback on CPU (supports `[T, n]` and `[S, T, n]`)."""
     if x.is_cuda:
@@ -434,6 +485,13 @@ class PackedQwen4LMHead:
                     self._fast_groups.append({"kind": "single", "bucket": b})
             _flush()
         self._cg_argmax_t1: tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor] | None = None
+        self.edit_rows: torch.Tensor | None = None  # AbliterationEdit: per-row logit scales
+        self.edit_scale: torch.Tensor | None = None
+
+    def _edit(self, logits: torch.Tensor) -> torch.Tensor:
+        if self.edit_rows is None:
+            return logits
+        return logits.index_copy(-1, self.edit_rows, logits.index_select(-1, self.edit_rows) * self.edit_scale)
 
     def _forward_fast_t14(self, x2: torch.Tensor, T: int) -> torch.Tensor:
         parts = []
@@ -455,7 +513,7 @@ class PackedQwen4LMHead:
                     s_in=bk.get("s_in"),
                 ).float()
                 parts.append(y_b)
-        return torch.cat(parts, dim=-1).index_select(-1, self.inv_perm)
+        return self._edit(torch.cat(parts, dim=-1).index_select(-1, self.inv_perm))
 
     @torch.no_grad()
     def argmax_t1(self, x: torch.Tensor) -> int:
@@ -501,7 +559,7 @@ class PackedQwen4LMHead:
                 s_in=bk.get("s_in"),
             )
             logits[:, bk["rows"]] = y_b.float()
-        return logits.reshape(*orig, self.V)
+        return self._edit(logits).reshape(*orig, self.V)
 
 
 class PackedQwen4MoE:
@@ -528,6 +586,7 @@ class PackedQwen4MoE:
 
         self.router_w = steering[f"{pref}.mlp.gate.weight"].to(device=device, dtype=torch.float32).contiguous()
         self.shared_gate_w = steering[f"{pref}.mlp.shared_expert_gate.weight"].to(device=device, dtype=torch.float32).contiguous()
+        self.edit_shared = self.edit_moe = None  # AbliterationEdit: (U M^T, U^T) of the shared expert / routed sum
 
         def _mk_lin(sub: str) -> PackedQwen4Linear:
             info = layer_meta["linears"][sub]
@@ -730,7 +789,7 @@ class PackedQwen4MoE:
 
         # Shared expert (fused gate+up stage on CUDA decode)
         sh_g, sh_u = self.shared_gu_fused(x)
-        sh = self.shared_down(F.silu(sh_g) * sh_u)
+        sh = _apply_out_edit(self.shared_down(F.silu(sh_g) * sh_u), self.edit_shared)
         sh = torch.sigmoid(F.linear(x.float(), self.shared_gate_w)).to(x.dtype) * sh
 
         # Top-K router (FP32 to avoid BF16 T=4 vs T=1 GEMM/GEMV tie flips on 256-expert boundaries)
@@ -782,7 +841,7 @@ class PackedQwen4MoE:
                 for s0 in range(0, N, 64):
                     s1 = min(N, s0 + 64)
                     out[s0:s1] = _fast_moe_slice(x[s0:s1], xr_all[s0:s1], topk_idx[s0:s1], topk_w[s0:s1])
-            return (out + sh).reshape(B, T, H)
+            return (_apply_out_edit(out, self.edit_moe) + sh).reshape(B, T, H)
 
         # Prefill / split-Flash / CPU reference path
         out = torch.zeros_like(x)
@@ -794,7 +853,7 @@ class PackedQwen4MoE:
             y_e = self._run_one_expert(e, x[tok_t], xr_all[tok_t])
             w_e = topk_w[tok_t, k_t].unsqueeze(-1)
             out.index_add_(0, tok_t, (y_e * w_e).to(out.dtype))
-        return (out + sh).reshape(B, T, H)
+        return (_apply_out_edit(out, self.edit_moe) + sh).reshape(B, T, H)
 
 
 def _repack_packed_linear_to_int8_cuda(
@@ -1235,6 +1294,7 @@ class Qwen4DecoderLayer:
         self.attn_hc = Qwen4GatedResidual(f"{pref}.attn_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, cfg, device, use_combine=True)
         self.mlp_hc = Qwen4GatedResidual(f"{pref}.mlp_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, cfg, device, use_combine=True)
         self.mlp = PackedQwen4MoE(layer_idx, layer_tensors, layer_meta, steering, luts, cfg, device, cold_store=cold_store)
+        self.edit_attn = None  # AbliterationEdit: (U M^T, U^T) of the attention output
 
         self.has_ple = (layer_idx + 1) in cfg.ple_layer_ids
         if self.has_ple:
@@ -1379,7 +1439,7 @@ class Qwen4DecoderLayer:
                     head_dim=self.cfg.linear_key_head_dim,
                     gate_sigmoid=(self.cfg.output_gate_type == "sigmoid"),
                 )
-                return self.out_proj(core)
+                return _apply_out_edit(self.out_proj(core), self.edit_attn)
             if B == 1 and 2 <= T <= 4:
                 core = fused_qwen4_deltanet_verify_tk(
                     cache.gdn_conv[self.layer_idx],
@@ -1400,7 +1460,7 @@ class Qwen4DecoderLayer:
                     head_dim=self.cfg.linear_key_head_dim,
                     gate_sigmoid=(self.cfg.output_gate_type == "sigmoid"),
                 )
-                return self.out_proj(core)
+                return _apply_out_edit(self.out_proj(core), self.edit_attn)
 
         z = z_raw.reshape(B, T, self.cfg.linear_num_value_heads, self.cfg.linear_value_head_dim)
         st_len = self.cfg.linear_conv_kernel_dim - 1
@@ -1462,7 +1522,7 @@ class Qwen4DecoderLayer:
             eps=self.cfg.rms_norm_eps,
             activation=self.cfg.output_gate_type,
         ).reshape(B, T, -1)
-        return self.out_proj(core)
+        return _apply_out_edit(self.out_proj(core), self.edit_attn)
 
     def _run_full_attn_common(
         self,
@@ -1569,7 +1629,7 @@ class Qwen4DecoderLayer:
         )
         attn_out = attn_out.transpose(1, 2).contiguous().reshape(B, T, -1)
         attn_out = attn_out * torch.sigmoid(gate)
-        return self.o_proj(attn_out)
+        return _apply_out_edit(self.o_proj(attn_out), self.edit_attn)
 
     def forward_pass1(
         self,
@@ -1619,6 +1679,11 @@ class Qwen4CUDAModel:
         ple_ram_mb: float = 0.0,
         kv_mode: str | None = None,
     ):
+        from ..inkling import nvrtc
+
+        # the fork's CUDA C kernels are tuned for Inkling: Qwen4 decodes faster on Triton (RTX A4500, 14.7 GB pack:
+        # 40.4 vs 32.3 tokens/s); LAMQ_CUDA_C=1 still turns them on
+        nvrtc.set_default(False)
         self.packed_dir = Path(packed_dir)
         self.device = torch.device(device)
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=True)
@@ -1651,6 +1716,14 @@ class Qwen4CUDAModel:
                 i, lt, layer_metas[i], self.steering, self.luts, self.config, self.device,
                 ple_reader=self.ple_reader, cold_store=self.cold_store,
             ))
+        self.edit = AbliterationEdit.find(self.packed_dir, self.config.hidden_size, self.device)
+        if self.edit is not None:
+            for i, L in enumerate(self.layers):
+                ed = self.edit.layers.get(i, {})
+                L.edit_attn, L.mlp.edit_shared, L.mlp.edit_moe = ed.get("attn"), ed.get("shared"), ed.get("moe")
+            self.lm_head.edit_rows, self.lm_head.edit_scale = self.edit.head_rows, self.edit.head_scale
+            print(f"[qwen4] model edit {self.edit.path.name}: {len(self.edit.layers)} layers"
+                  f"{f', {self.edit.head_rows.numel()} logit scales' if self.edit.head_rows is not None else ''}", file=sys.stderr)
         # Unsupported expert layouts select routes on the CPU, including in whole-RAM packs.
         self._graph_safe_experts = all(layer.mlp._fast_moe for layer in self.layers)
 

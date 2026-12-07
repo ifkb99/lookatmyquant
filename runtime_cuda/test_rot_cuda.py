@@ -28,11 +28,14 @@ def _ref(x, signs, out):
     return (A @ (xc * sc).reshape(S, T, a, b) @ B.T).reshape(S, T, n) / math.sqrt(n)
 
 
-# every decode shape of Inkling-2-Mini (in: attention inputs, o_proj, MoE sides; out: the stage outputs) and one
+# every decode shape of Inkling-2-Mini and Qwen4's power-of-2 sizes (in: attention inputs, o_proj, MoE sides; out: the stage outputs) and one
 # per-row sign layout with T > 1
 @pytest.mark.parametrize("S,T,n,out", [(5, 1, 2304, False), (1, 1, 3072, False), (1, 1, 2304, False), (8, 1, 1152, False),
                                        (2, 1, 1024, True), (1, 1, 2304, True), (1, 1, 384, True), (2, 1, 3072, True),
-                                       (8, 1, 2304, False), (2, 3, 1152, True)])
+                                       (8, 1, 2304, False), (2, 3, 1152, True),
+                                       # Qwen4: a = 64 (several column groups a block share the cross-warp step)
+                                       (1, 1, 4096, False), (3, 2, 4096, True), (1, 1, 8192, False), (2, 1, 8192, True),
+                                       (1, 1, 512, False)])
 def test_rotation_matches_float64(S, T, n, out):
     from runtime_cuda.inkling.rot_cuda import rotation
 
