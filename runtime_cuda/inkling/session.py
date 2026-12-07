@@ -75,6 +75,10 @@ class SampledDecodeGraph:
         self.step = torch.zeros(1, dtype=torch.long, device=dev)
         self.draws = torch.zeros(max_steps + 1, device=dev)
         self.temp = torch.ones(1, device=dev)
+        if cache.uses_two_tier_kv:
+            # Two-tier K2V1 uses dynamic host LRU + async copy_stream prefetch, so run eagerly (as GreedyDecodeGraph).
+            self.graph: torch.cuda.CUDAGraph | None = None
+            return
         scratch = scratch if scratch is not None else model.make_cache(
             cache.capacity, global_kv_mode=cache.global_kv_mode, kv_vram_cells=cache.kv_vram_cells,
             prefill_chunk=cache.prefill_chunk)
@@ -104,7 +108,13 @@ class SampledDecodeGraph:
         return torch.where(total.isfinite(), pick, -1)
 
     def replay(self):
-        self.graph.replay()
+        if self.graph is not None:
+            self.graph.replay()
+            return
+        nxt = self._sample(self.model.logits(self.model.decode_step(self.tok, self.cache)))
+        self.tok.copy_(nxt)
+        self.out.index_copy_(0, self.step, nxt)
+        self.step.add_(1)
 
 
 class _Checkpoint:

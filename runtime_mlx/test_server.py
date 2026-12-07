@@ -581,6 +581,268 @@ def test_disk_prompt_cache_delta_round_trip() -> None:
         assert float(mx.abs(rc.conv_states[0][0] - c2.conv_states[0][0]).max()) == 0.0
 
 
+def test_continuous_batch_server_wiring() -> None:
+    import argparse
+    import queue as _queue
+    from runtime_mlx.server import add_serve_args
+
+    ap = argparse.ArgumentParser()
+    add_serve_args(ap)
+    d0 = ap.parse_args(["fake_model"])
+    assert (d0.max_batch, d0.prefill_step, d0.dspark_max_batch, d0.no_prefix_cache) == (32, 512, 4, False)
+    d1 = ap.parse_args(["fake_model", "--max-batch", "16", "--prefill-step", "256", "--dspark-max-batch", "2", "--no-prefix-cache"])
+    assert (d1.max_batch, d1.prefill_step, d1.dspark_max_batch, d1.no_prefix_cache) == (16, 256, 2, True)
+
+    engine = Engine.__new__(Engine)
+    engine.args = SimpleNamespace(
+        context=128, max_tokens=32, reasoning_effort="medium",
+        temp=0.0, top_p=1.0, prefill_chunk=-1, no_repeat_guard=True,
+    )
+    engine.tok = SimpleNamespace(apply_chat_template=lambda *a, **kw: [1, 2, 3])
+    engine.hf = ByteTokenizer()
+    engine.ids = dict(IDS)
+    engine.m = SimpleNamespace(cfg=SimpleNamespace(loop_passes=3), lm_head=SimpleNamespace(order_mx=SimpleNamespace(size=1024)))
+    engine.drafter = None
+    engine.prompt_cache = None
+
+    class FakeScheduler:
+        def __init__(self):
+            self.submitted = []
+
+        def submit(self, job, gone):
+            self.submitted.append(job)
+            q: _queue.Queue = _queue.Queue()
+            q.put(("meta", {"prompt_cached_tokens": 64, "prefill_s": 0.01}))
+            for tok in engine.hf.encode(SPECIAL["model"] + SPECIAL["text"] + "batched" + SPECIAL["end"] + SPECIAL["eos"]):
+                q.put(("tok", tok))
+            q.put(("done", {"prompt_cached_tokens": 64, "prefill_s": 0.01, "aborted": False}))
+            return q
+
+    engine.scheduler = FakeScheduler()
+    job = engine.prepare({"messages": [{"role": "user", "content": "Hello."}]})
+    emitted: list[tuple] = []
+    usage, finish = engine.run(job, lambda k, v: emitted.append((k, v)), lambda: False)
+    assert finish == "stop" and "".join(v for k, v in emitted if k == "content") == "batched"
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 64
+
+    # Concurrent HTTP admission: max_concurrent=4 admits 4 simultaneous requests with HTTP 200 and 503s the 5th
+    entered_count = [0]
+    all_entered = threading.Event()
+    release = threading.Event()
+    mu = threading.Lock()
+
+    class ConcurrentFakeEngine(FakeEngine):
+        max_concurrent = 4
+
+        def run(self, job, emit, gone):
+            with mu:
+                entered_count[0] += 1
+                if entered_count[0] == 4:
+                    all_entered.set()
+            if not release.wait(10):
+                raise RuntimeError("timed out waiting for concurrent barrier")
+            return super().run(job, emit, gone)
+
+    srv = BoundedHTTPServer(
+        ("127.0.0.1", 0),
+        make_handler(ConcurrentFakeEngine(), "inkling-batch"),
+        max_connections=24,
+    )
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    job_body = {"messages": [{"role": "user", "content": "hi"}]}
+    results: list[int] = [0] * 4
+    threads = []
+    try:
+        for i in range(4):
+            def _run_i(idx=i):
+                results[idx] = _call(port, "POST", "/v1/chat/completions", job_body)[0]
+            t = threading.Thread(target=_run_i)
+            t.start()
+            threads.append(t)
+        assert all_entered.wait(5), f"expected 4 concurrent requests admitted, got {entered_count[0]}"
+        assert _call(port, "POST", "/v1/chat/completions", job_body)[0] == 503
+        release.set()
+        for t in threads:
+            t.join()
+        assert results == [200, 200, 200, 200], results
+    finally:
+        release.set()
+        for t in threads:
+            t.join()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_qwen4_output_parser_and_effort() -> None:
+    from runtime_mlx.server import Qwen4OutputParser, _qwen4_effort
+
+    # Reasoning effort mapping for Qwen4 chat template (off, low, high, xhigh)
+    assert _qwen4_effort("none") == "off"
+    assert _qwen4_effort("off") == "off"
+    assert _qwen4_effort("minimal") == "low"
+    assert _qwen4_effort("low") == "low"
+    assert _qwen4_effort("medium") == "high"
+    assert _qwen4_effort("high") == "high"
+    assert _qwen4_effort("xhigh") == "xhigh"
+    assert _qwen4_effort("max") == "xhigh"
+    assert _qwen4_effort(0.0) == "off"
+    assert _qwen4_effort(0.25) == "low"
+    assert _qwen4_effort(0.7) == "high"
+    assert _qwen4_effort(0.95) == "xhigh"
+
+    class Q4Tok:
+        def __init__(self):
+            self.vocab = {
+                1: "plan ", 2: "step", 3: "Answer: ", 4: "391",
+                5: "<function=add>\n<parameter=a>\n17\n</parameter>\n<parameter=b>\n23\n</parameter>\n</function>",
+                6: "</thi", 7: "nk>hi",
+                248046: "<|im_end|>", 248058: "<tool_call>", 248059: "</tool_call>",
+                248068: "<think>", 248069: "</think>",
+            }
+            self.rev = {v: k for k, v in self.vocab.items()}
+
+        def convert_tokens_to_ids(self, s):
+            return self.rev.get(s, -1)
+
+        def decode(self, ids, **_kw):
+            return "".join(self.vocab[i] for i in ids)
+
+    tok = Q4Tok()
+    # 1. Thinking pre-opened by template, special token </think>, then content, then EOS
+    p = Qwen4OutputParser(tok, {248046}, set(), starts_in_think=True)
+    evs = []
+    for t in [1, 2, 248069, 3, 4, 248046]:
+        evs.extend(p.feed(t))
+    evs.extend(p.close())
+    assert p.done and p.finish == "stop", (p.done, p.finish)
+    assert "".join(v for k, v in evs if k == "reasoning") == "plan step", evs
+    assert "".join(v for k, v in evs if k == "content") == "Answer: 391", evs
+
+    # 2. Effort=off (starts outside think), XML tool call with typed JSON args
+    p2 = Qwen4OutputParser(tok, {248046}, {"add"}, starts_in_think=False)
+    evs2 = []
+    for t in [248058, 5, 248059, 248046]:
+        evs2.extend(p2.feed(t))
+    evs2.extend(p2.close())
+    assert p2.done and p2.finish == "tool_calls", (p2.done, p2.finish)
+    tools = [v for k, v in evs2 if k == "tool"]
+    assert len(tools) == 1, tools
+    assert tools[0]["function"]["name"] == "add"
+    assert json.loads(tools[0]["function"]["arguments"]) == {"a": 17, "b": 23}
+
+    # 3. Partial </think> split across text chunks
+    p3 = Qwen4OutputParser(tok, {248046}, set(), starts_in_think=True)
+    evs3 = []
+    for t in [1, 6, 7, 248046]:
+        evs3.extend(p3.feed(t))
+    evs3.extend(p3.close())
+    assert "".join(v for k, v in evs3 if k == "reasoning") == "plan ", evs3
+    assert "".join(v for k, v in evs3 if k == "content") == "hi", evs3
+
+
+def test_qwen4_serve_args_and_engine_wiring() -> None:
+    import argparse
+    from unittest.mock import patch
+    from runtime_mlx.server import Engine, add_serve_args
+
+    p = argparse.ArgumentParser()
+    add_serve_args(p)
+    args = p.parse_args([
+        "qwen4-split", "--router-mode", "fast", "--ple-ram-mb", "128", "--reasoning-effort", "off",
+    ])
+    assert args.router_mode == "fast"
+    assert args.ple_ram_mb == 128.0
+    assert args.reasoning_effort == "off"
+
+    # Verify Engine._load + prepare + _run + HTTP round-trip on a qwen4-packed-1-split model
+    class FakeQ4Tok:
+        eos_token_id = 248046
+        chat_template = "{% if reasoning_effort not in ('xhigh','high','low','off') %}{{ raise_exception('bad') }}{% endif %}"
+
+        def __init__(self):
+            self.vocab = {10: "thought", 11: "OK", 248069: "</think>", 248046: "<|im_end|>"}
+            self.rev = {v: k for k, v in self.vocab.items()}
+            self.seen_efforts = []
+
+        def convert_tokens_to_ids(self, s):
+            return self.rev.get(s, -1)
+
+        def decode(self, ids, **_kw):
+            return "".join(self.vocab[i] for i in ids)
+
+        def apply_chat_template(self, messages, **kw):
+            eff = kw.get("reasoning_effort")
+            assert eff in ("xhigh", "high", "low", "off"), eff
+            self.seen_efforts.append(eff)
+            return [1, 2, 3] if kw.get("tokenize") else "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+
+    fake_tok = FakeQ4Tok()
+    fake_model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=256, eos_token_id=248044),
+        is_split=True,
+        active_router_mode="fast",
+        close=lambda: None,
+    )
+    fake_rt = SimpleNamespace(model=fake_model, tokenizer=fake_tok, drafter=None)
+
+    def fake_stream_qwen4(model, ids, *, max_tokens, temp, top_p, top_k, eos_ids, drafter,
+                          stats_out, prompt_cache, prefill_chunk):
+        assert model is fake_model
+        assert 248046 in eos_ids
+        assert prompt_cache is eng.prompt_cache and prompt_cache is not None
+        assert prefill_chunk == 13
+        stats_out.update(prompt_s=0.01, rounds_s=0.01, decode_tokens=3, prompt_cached_tokens=2)
+        yield [10]
+        yield [248069]
+        yield [11, 248046]
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1-split", "router_modes": ["stock", "fast"]}))
+        (d / "config.json").write_text(json.dumps({"text_config": {"eos_token_id": 248044}}))
+        (d / "generation_config.json").write_text(json.dumps({"eos_token_id": [248046, 248044]}))
+        sargs = p.parse_args([str(d), "--router-mode", "fast", "--ple-ram-mb", "64", "--reasoning-effort", "medium",
+                              "--global-kv", "q8_0", "--prefill-chunk", "13", "--prompt-cache", "1"])
+        with (
+            patch("runtime_mlx.runtime.Runtime.load", return_value=fake_rt) as mock_load,
+            patch("runtime_mlx.qwen4.stream_qwen4", side_effect=fake_stream_qwen4),
+        ):
+            eng = Engine(sargs)
+            try:
+                assert eng.fmt == "qwen4-packed-1"
+                assert eng.scheduler is None
+                assert eng.eos_ids == {248044, 248046}
+                mock_load.assert_called_once()
+                _, kw = mock_load.call_args
+                assert kw["router_mode"] == "fast" and kw["ple_ram_mb"] == 64.0
+                assert kw["global_kv"] == "q8_0"
+
+                srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(eng, "qwen4-3.5-10.6gb"))
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    status, _, raw = _call(
+                        srv.server_port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16},
+                    )
+                    assert status == 200, (status, raw)
+                    body = json.loads(raw)
+                    assert body["usage"]["prompt_tokens_details"]["cached_tokens"] == 2
+                    msg = body["choices"][0]["message"]
+                    assert msg["reasoning_content"] == "thought", msg
+                    assert msg["content"] == "OK", msg
+                    assert body["choices"][0]["finish_reason"] == "stop"
+                    assert fake_tok.seen_efforts[-1] == "high"
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                eng.close()
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()
@@ -594,6 +856,9 @@ def main() -> None:
     test_openai_responses_endpoint()
     test_repetition_guard()
     test_disk_prompt_cache_delta_round_trip()
+    test_continuous_batch_server_wiring()
+    test_qwen4_output_parser_and_effort()
+    test_qwen4_serve_args_and_engine_wiring()
     print("ALL LAMQ SERVE TESTS PASSED!", flush=True)
 
 

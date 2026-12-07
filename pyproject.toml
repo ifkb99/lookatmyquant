@@ -4,17 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lookatmyquant"
-version = "0.3.0"
-description = "Quantization compiler, Apple Silicon MLX runtime and NVIDIA CUDA runtime for LookAtMyQuant models"
+version = "0.5.1"
+description = "Quantization compiler and Apple Silicon (MLX) / NVIDIA CUDA runtimes for trellis-quantized models, speculative decoding, and Sentinel monitoring"
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"
+keywords = ["quantization", "llm", "mlx", "cuda", "speculative-decoding", "trellis", "moe"]
 dependencies = [
     "numpy",
     "huggingface-hub",
     "mlx; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx-lm; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
+
+[project.urls]
+Homepage = "https://lookatmyquant.com"
+Repository = "https://github.com/ShinMegamiBoson/lookatmyquant"
+Models = "https://huggingface.co/shinmegamiboson"
 
 [project.optional-dependencies]
 compiler = [
@@ -32,13 +38,18 @@ cuda = [
     "transformers==5.16.1",
     "safetensors==0.8.0",
 ]
+turbo4-cuda = [
+    "vllm",
+    "cupy-cuda12x",
+    "safetensors",
+]
 
 [project.scripts]
 lamq = "runtime_mlx.cli:main"
 
 [tool.setuptools]
 py-modules = ["compiler_artifact"]
-packages = ["runtime_mlx", "runtime_mlx.strategies", "runtime_mlx.inkling", "runtime_cuda", "runtime_cuda.inkling", "runtime_cuda.inkling_cuda", "opgraph"]
+packages = ["runtime_mlx", "runtime_mlx.strategies", "runtime_mlx.inkling", "runtime_mlx.turbo4", "runtime_mlx.qwen4", "runtime_cuda", "runtime_cuda.inkling", "runtime_cuda.inkling_cuda", "runtime_cuda.turbo4", "runtime_cuda.qwen4", "opgraph"]
 
 [tool.setuptools.package-data]
 runtime_mlx = ["chat.html"]

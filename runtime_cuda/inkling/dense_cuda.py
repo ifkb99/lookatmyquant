@@ -14,6 +14,7 @@ from .nvrtc import Kernel
 def _lm_spec(fmt: str, levels: torch.Tensor):
     """(k, g, logK, hash, CH, NW, table) of a Lloyd-Max matrix: CH indices a chunk (a whole number of words)."""
     k = int(fmt[2:])
+    assert k in (6, 8), fmt  # lm4 / lm5 (Qwen4) have no CUDA C decode here: DenseStageGEMV falls back to Triton
     CH = 16 if k == 6 else 4  # lm6: 16 indices = 96 bits = 3 words; lm8: 4 = 1 word
     return k, 1, 0, 0, CH, CH * k // 32, levels.float().contiguous().reshape(-1)
 

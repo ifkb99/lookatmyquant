@@ -30,9 +30,9 @@ def _add_runtime_args(
     )
     parser.add_argument(
         "--mode",
-        choices=("linear", "chat-fork", "copy-wide"),
+        choices=("linear", "chat-fork", "copy-wide", "autodyn16", "autospec", "dense"),
         default=None if allow_cuda else "linear",
-        help="MLX speculative verifier strategy when --drafter is set",
+        help="MLX speculative verifier strategy (e.g. linear/chat-fork/copy-wide, or autodyn16/autospec/dense for Turbo4)",
     )
     parser.add_argument(
         "--block-size", type=int, default=None if allow_cuda else 8, help="MLX draft block size (8 or 16)"
@@ -54,7 +54,18 @@ def _add_runtime_args(
     )
     parser.add_argument(
         "--prefill-chunk", type=int, default=None if allow_cuda else -1,
-        help="Inkling prompt tokens per prefill chunk (-1 automatic, 0 one pass)",
+        help="prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512, Inkling MLX uses -1 for automatic and 0 for one pass)",
+    )
+    parser.add_argument(
+        "--global-kv",
+        default=None,
+        help=(
+            "Qwen4 supports bf16, q8_0, q4_0 and, on CUDA, auto or host_q8. "
+            "Inkling defaults to fp16 on MLX and auto on CUDA Triton (fp16 or k2v1 by available VRAM). "
+            "Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, "
+            "k2v1 (two-tier K2V1 + exact Q8: RAM-offloaded on CUDA, single-pass zero-copy on Mac), "
+            "or k2v1_disk (Mac NVMe-offloaded Q8 + 4K RAM LRU for 16-24 GB Macs)"
+        ),
     )
     parser.add_argument("--system", default=None, help="optional system message")
     parser.add_argument(
@@ -77,6 +88,23 @@ def _add_runtime_args(
         "--full-vocab",
         action="store_true",
         help="score the full vocabulary for drafter proposals",
+    )
+    parser.add_argument(
+        "--codec",
+        choices=("full", "latin"),
+        default="full",
+        help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
+    )
+    parser.add_argument(
+        "--router-mode",
+        default=None,
+        help="router mode for Qwen4 RAM+Flash split models (stock, balanced, sweetspot, turbo, fast)",
+    )
+    parser.add_argument(
+        "--ple-ram-mb",
+        type=float,
+        default=0.0,
+        help="optional RAM budget in MB to pin the hottest Qwen4 Layer-1 PLE n-gram buckets in memory (0 = stream all buckets via parallel pread)",
     )
     parser.add_argument(
         "--dense-drafter",
@@ -102,6 +130,10 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
         verify=not args.no_verify,
         drafter_int8=not args.dense_drafter,
         full_vocab=args.full_vocab,
+        codec=getattr(args, "codec", "full"),
+        global_kv=getattr(args, "global_kv", None),
+        router_mode=getattr(args, "router_mode", None),
+        ple_ram_mb=getattr(args, "ple_ram_mb", 0.0),
     )
 
 
@@ -158,10 +190,21 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
 
     from runtime_cuda import eos_ids, load_drafter, open_model, stream_tokens
 
-    with open_model(
-        args.model, device=args.device, engine=args.engine or "auto", revision=args.revision,
-        drafter=args.drafter,
-    ) as (model, tokenizer):
+    open_kw: dict = {
+        "device": args.device,
+        "engine": args.engine or "auto",
+        "revision": args.revision,
+        "drafter": args.drafter,
+    }
+    if getattr(args, "codec", "full") != "full":
+        open_kw["codec"] = args.codec
+    if getattr(args, "global_kv", None) is not None:
+        open_kw["global_kv"] = args.global_kv
+    if getattr(args, "router_mode", None) is not None:
+        open_kw["router_mode"] = args.router_mode
+    if getattr(args, "ple_ram_mb", 0.0):
+        open_kw["ple_ram_mb"] = args.ple_ram_mb
+    with open_model(args.model, **open_kw) as (model, tokenizer):
         if args.raw:
             ids = tokenizer.encode(prompt, add_special_tokens=False)
         else:
@@ -169,6 +212,8 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
         context = len(ids) + args.max_tokens - 1
         if not ids or context > model.context_limit:
             raise ValueError("prompt is empty or prompt and generation exceed the model context")
+        if getattr(model, "engine", None) == "native":
+            model.warn_native_kv_pressure(context)
         drafter = load_drafter(model, args.drafter, context=context) if args.drafter else None
         stop_ids = eos_ids(model, tokenizer)
         decoder = DecodeStream(skip_special_tokens=True)
@@ -177,7 +222,7 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
         with closing(stream_tokens(
             model, ids, max_tokens=args.max_tokens, eos_ids=stop_ids,
             drafter=drafter, draft_block_size=args.draft_block_size or 2, temperature=args.temp,
-            seed=args.seed, stats_out=stats,
+            seed=args.seed, stats_out=stats, prefill_chunk=args.prefill_chunk,
         )) as tokens:
             for tid in tokens:
                 if tid in stop_ids:
@@ -286,6 +331,35 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from .sentinel import Sentinel
+
+    response = args.response
+    if response is None or response == "-":
+        response = sys.stdin.read()
+    sentinel = Sentinel.load(
+        args.model,
+        adapter=args.adapter,
+        verify=not args.no_verify,
+        profile=args.profile,
+    )
+    verdict = sentinel.audit(
+        args.prompt,
+        response,
+        mode=args.audit_mode,
+        threshold=args.threshold,
+    )
+    if args.json:
+        print(json.dumps(verdict.to_dict(), indent=2))
+    else:
+        status = "FLAGGED" if verdict.flagged else "CLEAN"
+        print(
+            f"{status}  score={verdict.score:.3f} (threshold={verdict.threshold:.2f}, "
+            f"mode={verdict.mode}, passes={verdict.passes_used}, {verdict.elapsed_ms:.1f} ms)"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="lamq",
@@ -327,9 +401,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_info.add_argument("model", help="local model directory or Hugging Face repo ID")
     p_info.set_defaults(func=_cmd_info)
 
+    p_audit = sub.add_parser(
+        "audit",
+        help="audit a prompt/response pair with a packed LookAtMyQuant Sentinel model",
+    )
+    p_audit.add_argument("model", help="local Sentinel directory or Hugging Face repo ID")
+    p_audit.add_argument("-p", "--prompt", required=True, help="user prompt that produced the response")
+    p_audit.add_argument(
+        "-r",
+        "--response",
+        default=None,
+        help="assistant response to audit (omit or pass '-' to read stdin)",
+    )
+    p_audit.add_argument("--adapter", default=None, help="optional path to an Auditor LoRA directory or safetensors file")
+    p_audit.add_argument("--profile", default=None, help="optional path to a cached sentinel_profile.npz")
+    p_audit.add_argument(
+        "--audit-mode",
+        choices=("fast", "phle", "dual", "cascade"),
+        default="dual",
+        help="audit strategy: fast (1 pass), phle (4 passes), dual (5 passes), or cascade (1->5 early exit)",
+    )
+    p_audit.add_argument("--threshold", type=float, default=1.5, help="flagging threshold on the calibrated score")
+    p_audit.add_argument("--no-verify", action="store_true", help="skip local checksum verification")
+    p_audit.add_argument("--json", action="store_true", help="emit JSON verdict")
+    p_audit.set_defaults(func=_cmd_audit)
+
     from .server import add_serve_args, serve
 
-    p_serve = sub.add_parser("serve", help="OpenAI-compatible HTTP server (packed Inkling-2-Mini models)")
+    p_serve = sub.add_parser("serve", help="OpenAI-compatible HTTP server (packed Inkling-2-Mini and Qwen4 models)")
     add_serve_args(p_serve)
     p_serve.set_defaults(func=serve)
 
@@ -344,7 +443,7 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
         return
     if re.fullmatch(r"cuda(?::[0-9]+)?", args.device) is None:
         parser.error("--device must be mlx, cuda, or cuda:N")
-    for name in ("mode", "block_size", "prefill_chunk"):
+    for name in ("mode", "block_size"):
         if getattr(args, name) is not None:
             parser.error(f"--{name.replace('_', '-')} is available only with MLX")
     for name in ("no_verify", "full_vocab", "dense_drafter", "no_adaptive"):

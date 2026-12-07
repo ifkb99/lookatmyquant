@@ -22,7 +22,7 @@ def adapters(generated, *, no_thinking=False, prompt_tokens=2):
     tokenizer.decode.side_effect = lambda tokens, **_: "".join(values[token] for token in tokens)
     tokenizer.encode.return_value = [0] * prompt_tokens
     tokenizer.apply_chat_template.side_effect = lambda _, *, tokenize, **kw: [0] * prompt_tokens if tokenize else "prompt"
-    args = SimpleNamespace(model="tiny", device="cuda", context=1024, drafter=None, prefill_chunk=0,
+    args = SimpleNamespace(model="tiny", device="cuda", context=1024, drafter=None, prefill_chunk=-1,
                            no_thinking=no_thinking, reasoning_effort="low", max_tokens=100, temp=0., top_p=1.)
     model = SimpleNamespace(context_limit=1024, lm_head=SimpleNamespace(order_mx=SimpleNamespace(size=len(table))))
     with (patch("runtime_cuda.server.open_model", return_value=nullcontext((model, tokenizer))),
@@ -39,6 +39,38 @@ def run_cuda(engine, request, output):
     with patch("runtime_cuda.server.stream_tokens", return_value=(t for t in output)) as backend:
         usage, finish = engine.run(engine.prepare(request), lambda *ev: events.append(ev), lambda: False)
     return events, usage, finish, backend.call_args.kwargs
+
+
+def test_qwen4_prompt_cache_and_prefill_chunk():
+    from runtime_mlx.prompt_cache_disk import CudaPromptCache
+
+    model = SimpleNamespace(context_limit=8192, engine="qwen4", target=SimpleNamespace(config=SimpleNamespace(vocab_size=256)))
+    tokenizer = Mock()
+    tokenizer.convert_tokens_to_ids.return_value = -1
+    args = SimpleNamespace(model="tiny", device="cuda", context=4096, global_kv="host_q8", drafter=None,
+                           prefill_chunk=13, prompt_cache=1, top_p=1.0)
+    with (patch("runtime_cuda.server.open_model", return_value=nullcontext((model, tokenizer))) as opened,
+          patch("runtime_cuda.server.eos_ids", return_value={250})):
+        engine = CudaEngine(args)
+    try:
+        assert opened.call_args.kwargs["global_kv"] == "host_q8"
+        assert isinstance(engine.prompt_cache, CudaPromptCache)
+        job = dict(ids=[1, 2, 3], max_tokens=1, blocked_token=None, temperature=0.0, seed=None, tool_names=set())
+        def generate(model, ids, **kwargs):
+            assert kwargs["prefill_chunk"] == 13
+            if job.get("use_cache", True):
+                assert kwargs["prompt_cache"] is engine.prompt_cache
+                kwargs["stats_out"].update(prompt_cached_tokens=2)
+            else:
+                assert "prompt_cache" not in kwargs
+            yield 250
+        with patch("runtime_cuda.server.stream_tokens", side_effect=generate):
+            for enabled in (True, False):
+                job["use_cache"] = enabled
+                usage, _ = engine.run(job, lambda *_: None, lambda: False)
+                assert usage["prompt_tokens_details"]["cached_tokens"] == (2 if enabled else 0)
+    finally:
+        engine.close()
 
 
 def run_mlx(engine, request, output):
@@ -209,6 +241,7 @@ def test_explicit_cuda_serve_switch_preserves_hard_no_thinking():
 
 
 if __name__ == "__main__":
+    test_qwen4_prompt_cache_and_prefill_chunk()
     test_tool_calls_require_completed_declared_frame()
     test_incoming_tools_and_history_arguments()
     test_tool_choice_controls_template_and_response_on_both_backends()

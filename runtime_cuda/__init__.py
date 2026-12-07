@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -27,9 +28,22 @@ class LoadedModel:
 
     @property
     def context_limit(self):
+        if self.engine == "turbo4" and self.target is not None:
+            return int(getattr(self.target, "context_limit", self.target.max_seq))
         config = json.loads((self.path / "config.json").read_text())
         text = config.get("text_config", config)
-        return int(text.get("max_position_embeddings", 32768))
+        return int(text.get("max_position_embeddings") or text.get("model_max_length") or 32768)
+
+    def warn_native_kv_pressure(self, context):
+        """Report whether the native FP32 cache would leave less than 1 GiB for execution."""
+        from .inkling.kv_policy import GIB, estimate_kv_bytes
+
+        free, _ = self.target.dev.cuda.memory()
+        needed = estimate_kv_bytes(self.target.cfg, context, element_bytes=4)
+        if needed + GIB > free:
+            print(f"[inkling] Warning: native DSpark uses FP32 KV (~{needed / GIB:.2f} GiB for {context} ctx) "
+                  f"with {free / GIB:.2f} GiB free. Omit --drafter and use --engine triton --global-kv k2v1 "
+                  "for long context.", file=sys.stderr)
 
 
 def _ordinal(device):
@@ -42,26 +56,82 @@ def _ordinal(device):
 
 
 @contextmanager
-def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None):
+def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full", global_kv=None, router_mode=None, ple_ram_mb=0.0):
     """Open a packed CUDA decoder and tokenizer for a sequence of requests."""
+    import os
+
     if engine not in ("auto", "native", "triton"):
         raise ValueError(f"Unknown CUDA engine {engine!r}")
+    from runtime_mlx.inkling_codec import resolve_codec
+
+    eff_codec = resolve_codec(codec)
+    selected_kv = global_kv if global_kv is not None else (os.environ.get("LAMQ_CUDA_GLOBAL_KV") or os.environ.get("LAMQ_GLOBAL_KV"))
     ordinal = _ordinal(device)
     path = resolve_path(path_or_repo, revision=revision)
     from transformers import AutoTokenizer
 
+    manifest_path = path / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+        if str(manifest.get("format", "")).startswith("turbo4-packed"):
+            import torch
+
+            from .turbo4 import Turbo4CUDAEngine
+
+            if not torch.cuda.is_available():
+                raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
+            tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+            mtp_var = str(drafter) if drafter in ("eagle3_v4", "eagle3_v5", "none") else "auto"
+            eng = Turbo4CUDAEngine(path, device=f"cuda:{ordinal}", mtp_variant=mtp_var)
+            loaded = LoadedModel(eng, path, path_or_repo, "turbo4", ordinal)
+            try:
+                yield loaded, tokenizer
+            finally:
+                loaded.target = None
+            return
+        if str(manifest.get("format", "")).startswith("qwen4-packed"):
+            import torch
+
+            from .qwen4 import Qwen4CUDAModel
+            from .qwen4.codec import normalize_qwen4_kv
+
+            dev = f"cuda:{ordinal}" if torch.cuda.is_available() else "cpu"
+            kv_mode = normalize_qwen4_kv(selected_kv, cuda=True)
+            tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+            eng = Qwen4CUDAModel(
+                path,
+                device=dev,
+                router_mode=router_mode,
+                ple_ram_mb=float(ple_ram_mb or 0.0),
+                kv_mode=kv_mode,
+            )
+            loaded = LoadedModel(eng, path, path_or_repo, "qwen4", ordinal)
+            try:
+                yield loaded, tokenizer
+            finally:
+                loaded.target = None
+                eng.close()
+            return
+
+    from .inkling.kv_policy import _default_global_kv_mode
     from .inkling.schema import validate_packed_dir
 
+    eff_kv = _default_global_kv_mode(global_kv)
     formats = validate_packed_dir(path, deep=False)
-    needs_triton = "experts:nvfp4" in formats
+    compressed_kv = eff_kv not in ("auto", "fp16")
+    needs_triton = "experts:nvfp4" in formats or compressed_kv
     if engine == "auto":
         engine = "native" if drafter is not None and not needs_triton else "triton"
-    if engine == "native" and needs_triton:
+    if engine == "native" and "experts:nvfp4" in formats:
         raise ValueError("NVFP4 packs require the Triton CUDA engine")
+    if engine == "native" and compressed_kv:
+        raise ValueError(f"--global-kv {eff_kv} requires the Triton CUDA engine (--engine triton)")
     if engine == "triton" and drafter is not None:
         raise ValueError("DSpark currently requires the native CUDA engine and a trellis-only target")
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
     if engine == "native":
+        if eff_codec != "full":
+            raise ValueError("--codec latin requires the Triton CUDA engine")
         from .inkling_cuda.device_model import DeviceModel
         from .inkling_cuda.driver import Cuda
 
@@ -80,7 +150,13 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
 
         if not torch.cuda.is_available():
             raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
-        loaded = LoadedModel(Inkling2LoopPacked(path, f"cuda:{ordinal}"), path, path_or_repo, engine, ordinal)
+        loaded = LoadedModel(
+            Inkling2LoopPacked(path, f"cuda:{ordinal}", codec=eff_codec, tokenizer=tokenizer, global_kv_mode=eff_kv),
+            path,
+            path_or_repo,
+            engine,
+            ordinal,
+        )
         try:
             yield loaded, tokenizer
         finally:
@@ -92,10 +168,26 @@ def eos_ids(model: LoadedModel, tokenizer) -> set[int]:
     configured = json.loads(generation.read_text()).get("eos_token_id") if generation.exists() else None
     if configured is None:
         configured = tokenizer.eos_token_id
-    return {configured} if isinstance(configured, int) else set(configured or ())
+    out = {configured} if isinstance(configured, int) else set(configured or ())
+    if model.engine in ("turbo4", "qwen4") and (model.path / "config.json").exists():
+        cfg = json.loads((model.path / "config.json").read_text())
+        cfg_eos = cfg.get("text_config", cfg).get("eos_token_id")
+        if isinstance(cfg_eos, int):
+            out.add(cfg_eos)
+        elif isinstance(cfg_eos, list):
+            out.update(int(x) for x in cfg_eos)
+    return out
 
 
 def load_drafter(model, spec, *, context, revision=None):
+    if model.engine == "turbo4":
+        return None
+    if model.engine == "qwen4":
+        from .qwen4 import Qwen4DrafterCUDA
+
+        path = resolve_path(spec, revision=revision, drafter=True, target=model.source)
+        d_dir = path.parent if path.is_file() else path
+        return Qwen4DrafterCUDA(d_dir, device=model.target.device)
     if model.engine != "native":
         raise ValueError("DSpark currently requires the native CUDA engine and a trellis-only target")
     from .inkling_cuda.drafter import Drafter
@@ -178,6 +270,7 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
     generator.seed() if seed is None else generator.manual_seed(seed)
     draws = torch.rand(limit, generator=generator, device=target.device)
     cache = target.make_cache(len(ids) + limit - 1)
+    pf_chunk = 2048 if cache.uses_two_tier_kv else 1024
     reused = 0
     if prompt_cache is not None and len(ids) > 1:
         mkey = f"{target.packed_dir.resolve()}|kv={cache.global_kv_mode}"
@@ -187,13 +280,13 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
             cache.restore_from_snapshot(snap)
             reused = len(saved_toks)
         if reused < len(ids) - 1:
-            target.prefill(ids[reused : len(ids) - 1], cache)
+            target.prefill(ids[reused : len(ids) - 1], cache, chunk=pf_chunk)
             prompt_cache.store(ids[: len(ids) - 1], cache.snapshot_cpu(), model_key=mkey)
-            logits = target.prefill(ids[len(ids) - 1 :], cache)
+            logits = target.prefill(ids[len(ids) - 1 :], cache, chunk=pf_chunk)
         else:
-            logits = target.prefill(ids[reused:], cache)
+            logits = target.prefill(ids[reused:], cache, chunk=pf_chunk)
     else:
-        logits = target.prefill(ids, cache)
+        logits = target.prefill(ids, cache, chunk=pf_chunk)
     stats["prompt_cached_tokens"] = reused
     for step in range(limit):
         token, = sample_logits(logits, draws[step:step + 1], temperature, blocked)
@@ -205,14 +298,23 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
 
 
 def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, drafter=None, draft_block_size=2,
-                  temperature=0., seed=None, stats_out=None, prompt_cache=None, session=None, use_cache=True):
+                  temperature=0., seed=None, stats_out=None, prompt_cache=None, prefill_chunk=None, session=None,
+                  use_cache=True):
     """Yield generated token IDs, including EOS when generated."""
     if model.target is None:
         raise RuntimeError("The CUDA model is closed")
     ids = list(ids)
     if not ids or type(max_tokens) is not int or max_tokens < 1 or len(ids) + max_tokens - 1 > model.context_limit:
         raise ValueError("Prompt and generation exceed the context limit or are empty")
-    size = model.target.head.size if model.engine == "native" else model.target.order.numel()
+    size = (
+        model.target.vocab_size
+        if model.engine == "turbo4"
+        else (
+            model.target.config.vocab_size
+            if model.engine == "qwen4"
+            else (model.target.head.size if model.engine == "native" else model.target.order.numel())
+        )
+    )
     if any(not 0 <= token < size for token in ids) or blocked_token is not None and not 0 <= blocked_token < size:
         raise ValueError("Token ID outside the model vocabulary")
     if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
@@ -221,11 +323,30 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("Seed must be a 64-bit integer")
     if drafter is not None and (type(draft_block_size) is not int or draft_block_size < 2):
         raise ValueError("DSpark block size must be at least two")
-    if drafter is not None and model.engine != "native":
+    if drafter is not None and model.engine not in ("native", "qwen4"):
         raise ValueError("DSpark currently requires the native CUDA engine")
+    if prefill_chunk not in (None, -1) and model.engine not in ("qwen4", "turbo4"):
+        raise ValueError("--prefill-chunk on CUDA requires a Qwen4 or Turbo4 model")
     eos = set(eos_ids)
     stats = {} if stats_out is None else stats_out
-    if model.engine == "native":
+    if model.engine == "turbo4":
+        tokens = model.target.stream_tokens(
+            ids, max_tokens=max_tokens, eos_ids=eos,
+            temperature=temperature, seed=seed, stats_out=stats,
+            prefill_chunk=None if prefill_chunk == -1 else prefill_chunk,
+        )
+    elif model.engine == "qwen4":
+        from .qwen4 import stream_qwen4_cuda
+
+        def _qwen4_flat():
+            for chunk in stream_qwen4_cuda(
+                model.target, ids, max_tokens=max_tokens, temp=temperature, eos_ids=eos,
+                drafter=drafter, stats_out=stats, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
+            ):
+                yield from chunk
+
+        tokens = _qwen4_flat()
+    elif model.engine == "native":
         tokens = _native_tokens(model, ids, max_tokens, eos, blocked_token, drafter, draft_block_size,
                                 temperature, seed, stats)
     else:

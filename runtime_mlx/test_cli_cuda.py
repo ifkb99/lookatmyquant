@@ -88,17 +88,21 @@ class CLITests(unittest.TestCase):
                 ("chat", [{"role": "system", "content": "system"}, {"role": "user", "content": "hello"}],
                  {"tokenize": True, "add_generation_prompt": True, "reasoning_effort": "none"}),
                 ("stream", [4, 5], {"max_tokens": 8, "eos_ids": {99},
-                                     "drafter": ("draft", 9), "draft_block_size": 3, "temperature": 0.7, "seed": 12}),
+                                     "drafter": ("draft", 9), "draft_block_size": 3, "temperature": 0.7, "seed": 12,
+                                     "prefill_chunk": None}),
                 ("close",),
             ])
             calls.clear()
             code, out, err = self.invoke(
-                "generate", "model", "--device", "cuda", "--raw", "-p", "unaltered", "--max-tokens", "3", "--stats",
+                "generate", "qwen4", "--device", "cuda", "--raw", "-p", "unaltered", "--max-tokens", "3",
+                "--global-kv", "host_q8", "--prefill-chunk", "13", "--stats",
             )
             self.assertEqual(code, 0)
             self.assertEqual(out, "☕\n")
             self.assertIn("stop=stop", err)
             self.assertEqual(calls[1], ("raw", "unaltered", False))
+            self.assertEqual(calls[0][2]["global_kv"], "host_q8")
+            self.assertEqual(calls[2][2]["prefill_chunk"], 13)
             self.assertNotIn("blocked_token", calls[2][2])
             calls.clear()
             code, _, _ = self.invoke("generate", "model", "--device", "cuda", "--thinking", "-p", "hello", "--max-tokens", "3")
@@ -108,7 +112,7 @@ class CLITests(unittest.TestCase):
 
     def test_backend_flag_validation(self):
         for extra in (
-            ["--mode", "linear"], ["--block-size", "8"], ["--prefill-chunk", "-1"], ["--no-verify"],
+            ["--mode", "linear"], ["--block-size", "8"], ["--no-verify"],
             ["--full-vocab"], ["--dense-drafter"], ["--no-adaptive"], ["--top-p", "0.9"],
             ["--temp", "nan"], ["--max-tokens", "0"], ["--draft-block-size", "4"],
         ):
@@ -136,6 +140,30 @@ class CLITests(unittest.TestCase):
             code, out, err = self.invoke("generate", "model", "-p", "input", "--json")
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(json.loads(out)["text"], "output")
+
+    def test_qwen4_router_and_ple_flags_forwarded(self):
+        captured = {}
+
+        class FakeRuntime:
+            def stream(self, prompt, **kwargs):
+                captured["prefill_chunk"] = kwargs["prefill_chunk"]
+                yield Chunk(text="391", prompt_tokens=3, generation_tokens=1, finish_reason="stop")
+
+        def fake_load(model, **kwargs):
+            captured["model"] = model
+            captured.update(kwargs)
+            return FakeRuntime()
+
+        with patch("runtime_mlx.cli.Runtime.load", side_effect=fake_load):
+            code, out, err = self.invoke(
+                "generate", "qwen4-split", "--router-mode", "fast", "--ple-ram-mb", "128", "-p", "17*23", "--json",
+                "--global-kv", "q4_0", "--prefill-chunk", "13",
+            )
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["text"], "391")
+        self.assertEqual(captured["router_mode"], "fast")
+        self.assertEqual(captured["ple_ram_mb"], 128.0)
+        self.assertEqual((captured["global_kv"], captured["prefill_chunk"]), ("q4_0", 13))
 
 
 if __name__ == "__main__":

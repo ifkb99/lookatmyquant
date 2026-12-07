@@ -18,6 +18,7 @@ import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -25,8 +26,31 @@ import torch._dynamo
 import torch.nn.functional as F
 from safetensors.torch import load_file
 
-from .attention import decode_attention, prefill_attention_kv
-from .conv import KV_MODE_IDS, conv4_, dyn_conv4_, kv_conv_write_
+from .attention import (
+    decode_attention,
+    decode_attention_k2v1_twotier,
+    decode_attention_lm,
+    k2_lookahead_prob_score,
+    merge_q8_prefill_slabs_cuda,
+    prefill_attention_kv,
+    prefill_attention_kv_lm,
+    prefill_attention_q8_slab_online,
+)
+from .conv import (
+    KV_MODE_IDS,
+    conv4_,
+    default_rht_signs,
+    dyn_conv4_,
+    kv_conv_quant_k2v1_,
+    kv_conv_write_,
+    kv_conv_write_lm_,
+    lm_bytes_per_head,
+)
+from .k2v1_cache import CudaK2V1Slot, SharedPrefillSlabs
+from .kv_policy import (
+    _default_global_kv_mode, _normalize_kv_mode, _slot_is_sliding, _slot_phys_layer,
+    parse_kv_mode, resolve_inkling_cuda_kv_mode, sliding_cache_capacity,
+)
 from .fused import block_attn_res_fused, message_gates_fused
 from .packed_modules import FMT_ID, FastPackedLinear, FastPackedLMHead, _Mat, _signs, _t
 from .formats import FMT_PARAMS, NVFP4_FID, rht_in, rht_in_stack, rht_out, rht_out_stack
@@ -286,24 +310,13 @@ def moe_combine(dn, w):
 
 # ----------------------------------------------------------------------------- 48-visit static cache
 
-def _slot_is_sliding(cfg: Inkling2Config, slot: int) -> bool:
-    if slot < cfg.num_hidden_layers:
-        phys = slot
-    else:
-        n_loop = cfg.loop_end - cfg.loop_start
-        phys = cfg.loop_start + ((slot - cfg.num_hidden_layers) % n_loop)
-    return phys in cfg.local_layer_ids
+def _default_global_kv_plan() -> str | None:
+    raw = os.environ.get("LAMQ_CUDA_GLOBAL_KV_PLAN", "").strip()
+    return raw or None
 
 
-def _default_global_kv_mode() -> str:
-    mode = os.environ.get("LAMQ_CUDA_GLOBAL_KV", "fp16").strip().lower()
-    if mode == "q4":
-        mode = "q4_0"
-    elif mode == "q8":
-        mode = "q8_0"
-    if mode not in KV_MODE_IDS:
-        raise ValueError(f"LAMQ_CUDA_GLOBAL_KV must be one of {sorted(KV_MODE_IDS)}, got {mode!r}")
-    return mode
+def _default_shared_loop_kv() -> bool:
+    return os.environ.get("LAMQ_CUDA_SHARED_LOOP_KV", "0").strip().lower() in ("1", "true", "yes")
 
 
 def _default_kv_vram_cells() -> int | None:
@@ -316,13 +329,108 @@ def _default_kv_vram_cells() -> int | None:
     return val
 
 
+def _parse_plan_entry_mode(spec) -> str:
+    if isinstance(spec, (tuple, list)):
+        if len(spec) != 2:
+            raise ValueError(f"Expected (k_bits, v_bits) pair, got {spec!r}")
+        kb, vb = int(spec[0]), int(spec[1])
+        if kb == 16 and vb == 16:
+            return "fp16"
+        if kb == 8 and vb == 8:
+            return "q8_0"
+        return _normalize_kv_mode(f"lm{kb}" if kb == vb else f"lm{kb}_{vb}")
+    s = str(spec).strip().lower()
+    if s in ("2", "3", "4"):
+        return f"lm{s}"
+    if "," in s:
+        p0, p1 = (x.strip() for x in s.split(",", 1))
+        if p0.isdigit() and p1.isdigit():
+            return _parse_plan_entry_mode((int(p0), int(p1)))
+        if p0.startswith("lm") and p1.startswith("lm") and p0[2:].isdigit() and p1[2:].isdigit():
+            return _parse_plan_entry_mode((int(p0[2:]), int(p1[2:])))
+        raise ValueError(f"Unsupported KV plan entry {spec!r}")
+    return _normalize_kv_mode(s)
+
+
+def _resolve_slot_modes(
+    cfg: Inkling2Config,
+    n_slots: int,
+    is_sliding: list[bool],
+    default_mode: str,
+    plan: str | dict | None,
+) -> tuple[list[str], str | None]:
+    fallback = _normalize_kv_mode(default_mode)
+    entries: dict[int, str] = {}
+    if plan is not None:
+        if isinstance(plan, str):
+            items = [seg.strip() for seg in plan.split(";") if seg.strip()]
+            for seg in items:
+                if ":" not in seg:
+                    raise ValueError(f"Invalid LAMQ_CUDA_GLOBAL_KV_PLAN segment {seg!r} (expected 'layer:k,v' or 'layer:b')")
+                k_raw, v_raw = (x.strip() for x in seg.split(":", 1))
+                mode = _parse_plan_entry_mode(v_raw)
+                if k_raw.lower() in ("*", "default"):
+                    fallback = mode
+                else:
+                    entries[int(k_raw)] = mode
+        elif isinstance(plan, dict):
+            for k_raw, v_raw in plan.items():
+                mode = _parse_plan_entry_mode(v_raw)
+                if isinstance(k_raw, str) and k_raw.strip().lower() in ("*", "default"):
+                    fallback = mode
+                else:
+                    entries[int(k_raw)] = mode
+        else:
+            raise ValueError(f"global_kv_plan must be str, dict, or None, got {type(plan).__name__}")
+
+    for idx in entries:
+        if not (0 <= idx < n_slots):
+            raise ValueError(f"KV plan layer/slot {idx} out of range [0, {n_slots})")
+        if is_sliding[idx]:
+            raise ValueError(f"KV plan layer/slot {idx} is a sliding-window layer (must stay fp16)")
+
+    slot_modes = []
+    for s in range(n_slots):
+        if is_sliding[s]:
+            slot_modes.append("fp16")
+        elif s in entries:
+            slot_modes.append(entries[s])
+        else:
+            phys = _slot_phys_layer(cfg, s)
+            slot_modes.append(entries[phys] if phys in entries else fallback)
+    plan_parts = [f"*:{fallback}"] if fallback != default_mode else []
+    plan_parts.extend(f"{k}:{entries[k]}" for k in sorted(entries))
+    return slot_modes, ";".join(plan_parts) or None
+
+
+def _snapshot_pair(vram: torch.Tensor, host: torch.Tensor | None, n_save: int, vc: int | None, dim: int) -> torch.Tensor:
+    if vc is not None and n_save > vc:
+        assert host is not None
+        part_v = vram.narrow(dim, 0, vc).detach().cpu()
+        part_h = host.narrow(dim, 0, n_save - vc).detach().cpu()
+        return torch.cat([part_v, part_h], dim=dim).contiguous()
+    return vram.narrow(dim, 0, n_save).detach().cpu().contiguous()
+
+
+def _restore_pair(vram: torch.Tensor, host: torch.Tensor | None, src: torch.Tensor, vc: int | None, dim: int) -> None:
+    n_src = src.shape[dim]
+    if vc is not None and n_src > vc:
+        assert host is not None
+        vram.narrow(dim, 0, vc).copy_(src.narrow(dim, 0, vc), non_blocking=True)
+        host.narrow(dim, 0, n_src - vc).copy_(src.narrow(dim, vc, n_src - vc))
+    else:
+        vram.narrow(dim, 0, n_src).copy_(src, non_blocking=True)
+
+
 class Inkling2Cache:
     """Per-class 48-visit KV + causal-conv cache, CUDA-graph-capturable and long-context ready.
 
     - The 40 sliding-window visits allocate fixed FP16 ring buffers of `min(capacity, window + prefill_chunk)`
       cells (~335 MB total at any context length up to 262k).
-    - The 8 global visits support `fp16` (32 KiB/tok), `q8_0` (17 KiB/tok), and `q4_0` (9 KiB/tok), plus
-      optional tiered VRAM + pinned host-RAM storage (`kv_vram_cells`).
+    - The 8 global visits support `fp16` (32 KiB/tok), `q8_0` (17 KiB/tok), `q4_0` (9 KiB/tok), and Hadamard
+      Lloyd-Max (`lm4`, `lm4_3`, `lm4_2`, `lm3`, `lm3_2`, `lm2`, plus per-layer `global_kv_plan`), optional
+      `shared_loop_kv` aliasing across loop passes (`L11/L17` passes 0,1 -> canonical slots `41,47`), and
+      optional tiered VRAM + pinned host-RAM UVA storage (`kv_vram_cells`).
     - `pos` lives on the device so a captured CUDA decode graph replays at any sequence length without host sync.
     """
 
@@ -335,59 +443,160 @@ class Inkling2Cache:
         global_kv_mode: str | None = None,
         kv_vram_cells: int | None = None,
         prefill_chunk: int = 1024,
+        shared_loop_kv: bool | None = None,
+        global_kv_plan: str | dict | None = None,
     ):
         self.cfg, self.capacity, self.device = cfg, int(capacity), device
         self.prefill_chunk = int(prefill_chunk)
-        self.global_kv_mode = _default_global_kv_mode() if global_kv_mode is None else global_kv_mode
-        if self.global_kv_mode not in KV_MODE_IDS:
-            raise ValueError(f"unsupported global_kv_mode: {self.global_kv_mode!r}")
         if kv_vram_cells is None:
             kv_vram_cells = _default_kv_vram_cells()
         self.kv_vram_cells = kv_vram_cells
+        self.shared_loop_kv = _default_shared_loop_kv() if shared_loop_kv is None else bool(shared_loop_kv)
+        if global_kv_plan is None:
+            global_kv_plan = _default_global_kv_plan()
+        if global_kv_plan is None:
+            self.global_kv_mode = resolve_inkling_cuda_kv_mode(
+                cfg, self.capacity, device, self.prefill_chunk, requested=global_kv_mode,
+            )
+        else:
+            # Unspecified layers in an explicit plan keep their historical FP16 fallback.
+            mode = _default_global_kv_mode(global_kv_mode)
+            self.global_kv_mode = "fp16" if mode == "auto" else mode
 
         n, kvh, d = cfg.total_visits, cfg.num_key_value_heads, cfg.head_dim
-        sw_cap = min(self.capacity, cfg.sliding_window_size + max(self.prefill_chunk, 1))
+        sw_cap = sliding_cache_capacity(cfg, self.capacity, self.prefill_chunk)
         self.is_sliding = [_slot_is_sliding(cfg, s) for s in range(n)]
-        self.slot_mode: list[str] = []
-        self.slot_ring: list[bool] = []
-        self.kv: list[torch.Tensor] = []
-        self.scales: list[torch.Tensor | None] = []
-        self.kv_host: list[torch.Tensor | None] = []
-        self.scales_host: list[torch.Tensor | None] = []
-        self.vram_cells: list[int | None] = []
+        self.slot_mode, self.global_kv_plan_str = _resolve_slot_modes(
+            cfg, n, self.is_sliding, self.global_kv_mode, global_kv_plan,
+        )
 
+        share_active = self.shared_loop_kv and (cfg.loop_passes > 1)
+        n_loop = cfg.loop_end - cfg.loop_start
+        final_loop_offset = cfg.num_hidden_layers + (cfg.loop_passes - 2) * n_loop - cfg.loop_start
+        self.canonical_slot: list[int] = []
         for s in range(n):
+            if share_active and (not self.is_sliding[s]):
+                phys = _slot_phys_layer(cfg, s)
+                if cfg.loop_start <= phys < cfg.loop_end:
+                    self.canonical_slot.append(phys + final_loop_offset)
+                    continue
+            self.canonical_slot.append(s)
+
+        self.slot_family: list[str] = [""] * n
+        self.slot_k_bits: list[int] = [16] * n
+        self.slot_v_bits: list[int] = [16] * n
+        self.slot_ring: list[bool] = [False] * n
+        self.kv: list[torch.Tensor | None] = [None] * n
+        self.scales: list[torch.Tensor | None] = [None] * n
+        self.kv_host: list[torch.Tensor | None] = [None] * n
+        self.scales_host: list[torch.Tensor | None] = [None] * n
+        self.k_buf: list[torch.Tensor | None] = [None] * n
+        self.k_sc: list[torch.Tensor | None] = [None] * n
+        self.k_host: list[torch.Tensor | None] = [None] * n
+        self.k_sc_host: list[torch.Tensor | None] = [None] * n
+        self.v_buf: list[torch.Tensor | None] = [None] * n
+        self.v_sc: list[torch.Tensor | None] = [None] * n
+        self.v_host: list[torch.Tensor | None] = [None] * n
+        self.v_sc_host: list[torch.Tensor | None] = [None] * n
+        self.vram_cells: list[int | None] = [None] * n
+
+        self.k2v1_slots: list[CudaK2V1Slot | None] = [None] * n
+        self.lru_slots: int = max(128, int(os.environ.get("LAMQ_CUDA_KV_LRU_SLOTS", "4096")))
+        self.prefetch_topk: int = max(64, int(os.environ.get("LAMQ_CUDA_KV_PREFETCH_TOPK", "1024")))
+        self.recent_exact: int = max(16, int(os.environ.get("LAMQ_CUDA_KV_RECENT_EXACT", "64")))
+        self.prefill_slab: int = max(1024, int(os.environ.get("LAMQ_CUDA_KV_PREFILL_SLAB", "32768")))
+        self.offload_k2v1_prefill_mode: str = os.environ.get("LAMQ_CUDA_KV_OFFLOAD_K2V1_PREFILL", "auto").strip().lower()
+
+        any_lm = False
+        any_k2v1 = False
+        for s in range(n):
+            if self.canonical_slot[s] != s:
+                continue
             sw = self.is_sliding[s]
-            mode = "fp16" if sw else self.global_kv_mode
+            mode = self.slot_mode[s]
+            fam, kb, vb = parse_kv_mode(mode)
             ring = sw and sw_cap < self.capacity
             cap_s = sw_cap if sw else self.capacity
-            self.slot_mode.append(mode)
-            self.slot_ring.append(ring)
-
-            if mode == "fp16":
-                dtype, d_store, need_sc = torch.float16, d, False
-            elif mode == "q8_0":
-                dtype, d_store, need_sc = torch.int8, d, True
-            else:  # q4_0
-                dtype, d_store, need_sc = torch.uint8, d // 2, True
+            self.slot_family[s] = fam
+            self.slot_k_bits[s] = kb
+            self.slot_v_bits[s] = vb
+            self.slot_ring[s] = ring
 
             tiered = (not sw) and (kv_vram_cells is not None) and (0 < kv_vram_cells < cap_s)
             v_cells = int(kv_vram_cells) if tiered else cap_s
-            self.kv.append(torch.zeros(2, kvh, v_cells, d_store, dtype=dtype, device=device))
-            self.scales.append(
-                torch.zeros(2, kvh, v_cells, d // 32, dtype=torch.float16, device=device) if need_sc else None
-            )
-            if tiered:
-                h_cells = cap_s - v_cells
-                self.kv_host.append(torch.zeros(2, kvh, h_cells, d_store, dtype=dtype, pin_memory=True))
-                self.scales_host.append(
-                    torch.zeros(2, kvh, h_cells, d // 32, dtype=torch.float16, pin_memory=True) if need_sc else None
+            h_cells = cap_s - v_cells
+            if fam == "k2v1":
+                any_lm = True
+                any_k2v1 = True
+                self.k2v1_slots[s] = CudaK2V1Slot(
+                    n_kv=kvh,
+                    head_dim=d,
+                    capacity=cap_s,
+                    device=device,
+                    lru_slots=self.lru_slots,
+                    n_sinks=4,
+                    recent_protect=self.recent_exact,
+                    prefetch_topk=self.prefetch_topk,
                 )
-                self.vram_cells.append(v_cells)
+            elif fam == "lm":
+                any_lm = True
+                kb_bytes = lm_bytes_per_head(d, kb)
+                vb_bytes = lm_bytes_per_head(d, vb)
+                self.k_buf[s] = torch.zeros(kvh, v_cells, kb_bytes, dtype=torch.uint8, device=device)
+                self.k_sc[s] = torch.zeros(kvh, v_cells, dtype=torch.float16, device=device)
+                self.v_buf[s] = torch.zeros(kvh, v_cells, vb_bytes, dtype=torch.uint8, device=device)
+                self.v_sc[s] = torch.zeros(kvh, v_cells, dtype=torch.float16, device=device)
+                if tiered:
+                    self.k_host[s] = torch.zeros(kvh, h_cells, kb_bytes, dtype=torch.uint8, pin_memory=True)
+                    self.k_sc_host[s] = torch.zeros(kvh, h_cells, dtype=torch.float16, pin_memory=True)
+                    self.v_host[s] = torch.zeros(kvh, h_cells, vb_bytes, dtype=torch.uint8, pin_memory=True)
+                    self.v_sc_host[s] = torch.zeros(kvh, h_cells, dtype=torch.float16, pin_memory=True)
+                    self.vram_cells[s] = v_cells
             else:
-                self.kv_host.append(None)
-                self.scales_host.append(None)
-                self.vram_cells.append(None)
+                if fam == "fp16":
+                    dtype, d_store, need_sc = torch.float16, d, False
+                elif fam == "q8_0":
+                    dtype, d_store, need_sc = torch.int8, d, True
+                else:  # q4_0
+                    dtype, d_store, need_sc = torch.uint8, d // 2, True
+                self.kv[s] = torch.zeros(2, kvh, v_cells, d_store, dtype=dtype, device=device)
+                if need_sc:
+                    self.scales[s] = torch.zeros(2, kvh, v_cells, d // 32, dtype=torch.float16, device=device)
+                if tiered:
+                    self.kv_host[s] = torch.zeros(2, kvh, h_cells, d_store, dtype=dtype, pin_memory=True)
+                    if need_sc:
+                        self.scales_host[s] = torch.zeros(2, kvh, h_cells, d // 32, dtype=torch.float16, pin_memory=True)
+                    self.vram_cells[s] = v_cells
+
+        for s in range(n):
+            c = self.canonical_slot[s]
+            if c == s:
+                continue
+            self.slot_mode[s] = self.slot_mode[c]
+            self.slot_family[s] = self.slot_family[c]
+            self.slot_k_bits[s] = self.slot_k_bits[c]
+            self.slot_v_bits[s] = self.slot_v_bits[c]
+            self.slot_ring[s] = self.slot_ring[c]
+            self.kv[s] = self.kv[c]
+            self.scales[s] = self.scales[c]
+            self.kv_host[s] = self.kv_host[c]
+            self.scales_host[s] = self.scales_host[c]
+            self.k_buf[s] = self.k_buf[c]
+            self.k_sc[s] = self.k_sc[c]
+            self.k_host[s] = self.k_host[c]
+            self.k_sc_host[s] = self.k_sc_host[c]
+            self.v_buf[s] = self.v_buf[c]
+            self.v_sc[s] = self.v_sc[c]
+            self.v_host[s] = self.v_host[c]
+            self.v_sc_host[s] = self.v_sc_host[c]
+            self.vram_cells[s] = self.vram_cells[c]
+            self.k2v1_slots[s] = self.k2v1_slots[c]
+
+        self.uses_two_tier_kv: bool = any_k2v1
+        self.prefill_slabs: SharedPrefillSlabs | None = (
+            SharedPrefillSlabs(kvh, d, self.prefill_slab, device) if any_k2v1 else None
+        )
+        self.rht_signs = default_rht_signs(d, device) if any_lm else None
 
         kv_dim, H = kvh * d, cfg.hidden_size
         self.conv_state = [
@@ -399,23 +608,68 @@ class Inkling2Cache:
         self.seq_len = 0  # host mirror, updated by the caller after prefill/decode
 
     def kv_vram_bytes(self) -> int:
+        seen: set[int] = set()
         total = 0
-        for t in self.kv:
-            total += t.numel() * t.element_size()
-        for t in self.scales:
-            if t is not None:
-                total += t.numel() * t.element_size()
+        for seq in (self.kv, self.scales, self.k_buf, self.k_sc, self.v_buf, self.v_sc):
+            for t in seq:
+                if t is not None and id(t) not in seen:
+                    seen.add(id(t))
+                    total += t.numel() * t.element_size()
+        for ks in self.k2v1_slots:
+            if ks is not None and id(ks) not in seen:
+                seen.add(id(ks))
+                total += ks.vram_bytes()
         return total
 
     def kv_host_bytes(self) -> int:
+        seen: set[int] = set()
         total = 0
-        for t in self.kv_host:
-            if t is not None:
-                total += t.numel() * t.element_size()
-        for t in self.scales_host:
-            if t is not None:
-                total += t.numel() * t.element_size()
+        for seq in (self.kv_host, self.scales_host, self.k_host, self.k_sc_host, self.v_host, self.v_sc_host):
+            for t in seq:
+                if t is not None and id(t) not in seen:
+                    seen.add(id(t))
+                    total += t.numel() * t.element_size()
+        for ks in self.k2v1_slots:
+            if ks is not None and id(ks) not in seen:
+                seen.add(id(ks))
+                total += ks.host_bytes()
         return total
+
+    def begin_prefill_offload(self, prompt_tokens: int) -> bool:
+        """Temporarily offload K2V1 + LRU buffers to host RAM during prefill when VRAM headroom is tight."""
+        if not self.uses_two_tier_kv or prompt_tokens < 2:
+            return False
+        mode = self.offload_k2v1_prefill_mode
+        if mode in ("0", "false", "no", "off"):
+            return False
+        should = mode in ("1", "true", "yes", "force")
+        if not should and prompt_tokens >= 2048:
+            try:
+                free_b, _ = torch.cuda.mem_get_info(self.device)
+                should = free_b < int(3.5 * (1024 ** 3))
+            except Exception:
+                should = False
+        if not should:
+            return False
+        seen: set[int] = set()
+        for ks in self.k2v1_slots:
+            if ks is not None and id(ks) not in seen:
+                seen.add(id(ks))
+                ks.offload_k2v1_for_prefill()
+        torch.cuda.empty_cache()
+        return True
+
+    def end_prefill_offload(self) -> None:
+        """Restore K2V1 buffers back to VRAM and rebuild the 4,096-slot Q8 LRU cache after prefill."""
+        if not self.uses_two_tier_kv:
+            return
+        if self.prefill_slabs is not None:
+            self.prefill_slabs.release()
+        seen: set[int] = set()
+        for ks in self.k2v1_slots:
+            if ks is not None and id(ks) not in seen:
+                seen.add(id(ks))
+                ks.restore_k2v1_after_prefill()
 
     def reset(self):
         self.pos.zero_()
@@ -423,6 +677,12 @@ class Inkling2Cache:
         for slot in self.conv_state:
             for c in slot:
                 c.zero_()
+        if self.uses_two_tier_kv:
+            seen: set[int] = set()
+            for ks in self.k2v1_slots:
+                if ks is not None and id(ks) not in seen:
+                    seen.add(id(ks))
+                    ks.reset()
 
     def snapshot_cpu(self) -> dict:
         """Copy active KV + conv state to CPU tensors for `CudaPromptCache`."""
@@ -430,26 +690,27 @@ class Inkling2Cache:
         tensors: dict[str, torch.Tensor] = {}
         slot_lens: list[int] = []
         for s in range(len(self.kv)):
-            cap_s = self.kv[s].shape[2]
             if self.is_sliding[s]:
+                cap_s = self.kv[s].shape[2]
                 n_save = min(L, cap_s) if not self.slot_ring[s] else cap_s
-                tensors[f"kv.{s}"] = self.kv[s][:, :, :n_save, :].detach().cpu().contiguous()
-                slot_lens.append(n_save)
             else:
+                n_save = L
+            slot_lens.append(n_save)
+            if self.canonical_slot[s] == s:
                 vc = self.vram_cells[s]
-                if vc is not None and L > vc:
-                    part_v = self.kv[s][:, :, :vc, :].detach().cpu()
-                    part_h = self.kv_host[s][:, :, : L - vc, :].detach().cpu()
-                    tensors[f"kv.{s}"] = torch.cat([part_v, part_h], dim=2).contiguous()
-                    if self.scales[s] is not None:
-                        sv = self.scales[s][:, :, :vc, :].detach().cpu()
-                        sh = self.scales_host[s][:, :, : L - vc, :].detach().cpu()
-                        tensors[f"sc.{s}"] = torch.cat([sv, sh], dim=2).contiguous()
+                if self.slot_family[s] == "k2v1":
+                    assert self.k2v1_slots[s] is not None
+                    for tk, tv in self.k2v1_slots[s].snapshot_cpu(n_save).items():
+                        tensors[f"k2v1.{s}.{tk}"] = tv
+                elif self.slot_family[s] == "lm":
+                    tensors[f"k_buf.{s}"] = _snapshot_pair(self.k_buf[s], self.k_host[s], n_save, vc, dim=1)
+                    tensors[f"k_sc.{s}"] = _snapshot_pair(self.k_sc[s], self.k_sc_host[s], n_save, vc, dim=1)
+                    tensors[f"v_buf.{s}"] = _snapshot_pair(self.v_buf[s], self.v_host[s], n_save, vc, dim=1)
+                    tensors[f"v_sc.{s}"] = _snapshot_pair(self.v_sc[s], self.v_sc_host[s], n_save, vc, dim=1)
                 else:
-                    tensors[f"kv.{s}"] = self.kv[s][:, :, :L, :].detach().cpu().contiguous()
+                    tensors[f"kv.{s}"] = _snapshot_pair(self.kv[s], self.kv_host[s], n_save, vc, dim=2)
                     if self.scales[s] is not None:
-                        tensors[f"sc.{s}"] = self.scales[s][:, :, :L, :].detach().cpu().contiguous()
-                slot_lens.append(L)
+                        tensors[f"sc.{s}"] = _snapshot_pair(self.scales[s], self.scales_host[s], n_save, vc, dim=2)
             for ci, c_arr in enumerate(self.conv_state[s]):
                 tensors[f"conv.{s}.{ci}"] = c_arr.detach().cpu().contiguous()
         return {
@@ -457,6 +718,10 @@ class Inkling2Cache:
             "meta": {
                 "seq_len": L,
                 "global_kv_mode": self.global_kv_mode,
+                "global_kv_plan": self.global_kv_plan_str,
+                "shared_loop_kv": self.shared_loop_kv,
+                "slot_mode": list(self.slot_mode),
+                "canonical_slot": list(self.canonical_slot),
                 "slot_lens": slot_lens,
                 "slot_ring": list(self.slot_ring),
             },
@@ -467,28 +732,33 @@ class Inkling2Cache:
         meta = snap["meta"]
         if meta["global_kv_mode"] != self.global_kv_mode:
             raise ValueError(f"snapshot kv mode {meta['global_kv_mode']!r} != cache {self.global_kv_mode!r}")
+        if bool(meta.get("shared_loop_kv", False)) != self.shared_loop_kv:
+            raise ValueError(
+                f"snapshot shared_loop_kv={bool(meta.get('shared_loop_kv', False))} != cache {self.shared_loop_kv}"
+            )
+        if meta.get("slot_mode") is not None and list(meta["slot_mode"]) != self.slot_mode:
+            raise ValueError("snapshot slot_mode does not match cache slot_mode")
         L = int(meta["seq_len"])
         if L > self.capacity:
             raise ValueError(f"snapshot length {L} exceeds cache capacity {self.capacity}")
         tensors = snap["tensors"]
         for s in range(len(self.kv)):
-            src = tensors[f"kv.{s}"]
-            n_src = src.shape[2]
-            if self.is_sliding[s]:
-                self.kv[s][:, :, :n_src, :].copy_(src, non_blocking=True)
-            else:
+            if self.canonical_slot[s] == s:
                 vc = self.vram_cells[s]
-                if vc is not None and n_src > vc:
-                    self.kv[s][:, :, :vc, :].copy_(src[:, :, :vc, :], non_blocking=True)
-                    self.kv_host[s][:, :, : n_src - vc, :].copy_(src[:, :, vc:n_src, :])
-                    if self.scales[s] is not None:
-                        sc_src = tensors[f"sc.{s}"]
-                        self.scales[s][:, :, :vc, :].copy_(sc_src[:, :, :vc, :], non_blocking=True)
-                        self.scales_host[s][:, :, : n_src - vc, :].copy_(sc_src[:, :, vc:n_src, :])
+                if self.slot_family[s] == "k2v1":
+                    assert self.k2v1_slots[s] is not None
+                    self.k2v1_slots[s].restore_from_snapshot(
+                        {tk: tensors[f"k2v1.{s}.{tk}"] for tk in ("q8_kv", "q8_sc", "k2_buf", "k2_sc", "v1_buf", "v1_sc")}
+                    )
+                elif self.slot_family[s] == "lm":
+                    _restore_pair(self.k_buf[s], self.k_host[s], tensors[f"k_buf.{s}"], vc, dim=1)
+                    _restore_pair(self.k_sc[s], self.k_sc_host[s], tensors[f"k_sc.{s}"], vc, dim=1)
+                    _restore_pair(self.v_buf[s], self.v_host[s], tensors[f"v_buf.{s}"], vc, dim=1)
+                    _restore_pair(self.v_sc[s], self.v_sc_host[s], tensors[f"v_sc.{s}"], vc, dim=1)
                 else:
-                    self.kv[s][:, :, :n_src, :].copy_(src, non_blocking=True)
+                    _restore_pair(self.kv[s], self.kv_host[s], tensors[f"kv.{s}"], vc, dim=2)
                     if self.scales[s] is not None:
-                        self.scales[s][:, :, :n_src, :].copy_(tensors[f"sc.{s}"], non_blocking=True)
+                        _restore_pair(self.scales[s], self.scales_host[s], tensors[f"sc.{s}"], vc, dim=2)
             for ci in range(4):
                 self.conv_state[s][ci].copy_(tensors[f"conv.{s}.{ci}"], non_blocking=True)
         self.seq_len = L
@@ -729,6 +999,36 @@ class PackedDecoderLayer:
     def _msg_gate(self, name, h, msg):
         return message_gate(h, msg, *self.msg_gates[name])
 
+    def approx_q(self, h: torch.Tensor, block_states: list[torch.Tensor], pos: torch.Tensor, messages=None) -> torch.Tensor:
+        """Compute approximate global query `[H, D]` from residual state `h` two layers ahead (only Q projection)."""
+        cfg, eps = self.cfg, self.cfg.rms_norm_eps
+        h0 = h[:1]
+        bs0 = [b[:1] for b in block_states]
+        if messages is None:
+            q_in = block_attn_res_fused(self.attn_in_q[0:1], bs0 + [h0], self.q_in_ln[None], eps)[0]
+        else:
+            q_h = block_attn_res_fused(self.attn_in_q[0:1], bs0 + [h0])[0]
+            m0 = messages[0][:1]
+            gated = message_gates_fused(q_h[None], m0[None], *(w[0:1] for w in self.qkv_gate))[0]
+            q_in = norm_f(gated, self.q_in_ln, eps)
+        if self._dense_in_w is not None:
+            q_raw = F.linear(q_in.to(self._dense_in_w.dtype), self._dense_in_w[: self._q_m]).float()
+        else:
+            q_raw = self.q_lin(q_in)
+        pos0 = pos[:1]
+        q = q_post(q_raw, self.q_scale, pos0, cfg.qk_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, True)
+        return q[0]
+
+    def _decode_rel(self, rel_raw, q_in, sinks, pos, full: bool):
+        """Decode: relative-position states and sinks. The fused CUDA C path already has the sinks from the stage's
+        output rotations, so they are passed in and only the states are computed."""
+        cfg = self.cfg
+        if sinks is None:
+            return rel_state(rel_raw, self.rel_scale, q_in, self.sink_w, pos,
+                             cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
+        return rel_only(rel_raw, self.rel_scale, pos, cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha,
+                        cfg.log_scaling_n_floor, full), sinks
+
     def __call__(self, h, block_states, pos, cache: Inkling2Cache, slot: int, messages=None, decode: bool = False):
         cfg, eps = self.cfg, self.cfg.rms_norm_eps
         T = h.shape[0]
@@ -759,39 +1059,152 @@ class PackedDecoderLayer:
         else:
             q_raw, k_raw, v_raw, rel_raw, gate_raw = self._in_stage(q_in, k_in, v_in)
         q = q_post(q_raw, self.q_scale, pos, cfg.qk_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
-        kv = cache.kv[slot]
-        kv_kw = dict(
-            ring=cache.slot_ring[slot],
-            kv_mode=cache.slot_mode[slot],
-            scales=cache.scales[slot],
-            kv_host=cache.kv_host[slot],
-            scales_host=cache.scales_host[slot],
-            vram_cells=cache.vram_cells[slot],
-        )
         pk, pv = cache.conv_state[slot][0], cache.conv_state[slot][1]
-        if self.is_sliding:
-            kv_conv_write_(k_raw, v_raw, pk, pv, kv, pos, cfg.qk_l2_clip_threshold, eps, nkv,
-                           w_k=self.k_conv, w_v=self.v_conv, **kv_kw)
-        else:
-            kv_conv_write_(k_raw, v_raw, pk, pv, kv, pos, cfg.qk_l2_clip_threshold, eps, nkv,
-                           dyn=(k_in, v_in, self.k_dyn, self.v_dyn), **kv_kw)
-
         window = cfg.sliding_window_size if self.is_sliding else 0
-        if decode:
-            if sinks is None:
-                rel, sinks = rel_state(rel_raw, self.rel_scale, q_in, self.sink_w, pos,
-                                       cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
+        if cache.slot_family[slot] == "k2v1":
+            k2slot = cache.k2v1_slots[slot]
+            assert k2slot is not None
+            k2slot.finish_prefetch()
+            commit_kv = cache.canonical_slot[slot] == slot
+            q8_kv_c, q8_sc_c, k2_c, k2s_c, v1_c, v1s_c = kv_conv_quant_k2v1_(
+                k_raw, v_raw, pk, pv,
+                cfg.qk_l2_clip_threshold, eps, nkv,
+                w_k=self.k_conv if self.is_sliding else None,
+                w_v=self.v_conv if self.is_sliding else None,
+                dyn=None if self.is_sliding else (k_in, v_in, self.k_dyn, self.v_dyn),
+                rht_signs=cache.rht_signs,
+            )
+            start_pos = int(cache.seq_len)
+            L_cur = start_pos + T
+            k2slot.append_chunk(
+                start_pos, q8_kv_c, q8_sc_c, k2_c, k2s_c, v1_c, v1s_c,
+                update_lru=(decode or not k2slot.offloaded_prefill),
+                commit=commit_kv,
+            )
+            if decode:
+                rel_st_v, sinks_v = self._decode_rel(rel_raw, q_in, sinks, pos, full)
+                tn = tuning_for(q.device)
+                attn = decode_attention_k2v1_twotier(
+                    q,
+                    k2slot.lru_kv, k2slot.lru_sc, k2slot.lru_pos_gpu, k2slot.n_lru_used,
+                    k2slot.k2_buf, k2slot.k2_sc, k2slot.v1_buf, k2slot.v1_sc, k2slot.pos_to_lru_gpu,
+                    rel_st_v, sinks_v, pos, L_cur, cfg.rel_extent,
+                    proj=self.rel_proj,
+                    rht_signs=cache.rht_signs,
+                    block_k=tn.attn_block_k,
+                )
             else:
-                rel = rel_only(rel_raw, self.rel_scale, pos, cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha,
-                               cfg.log_scaling_n_floor, full)
-            tn = tuning_for(q.device)
-            attn = decode_attention(q[0], kv, rel[0], sinks[0], pos, window, cfg.rel_extent, proj=self.rel_proj,
-                                    nsplit=tn.attn_nsplit, block_k=tn.attn_block_k, **kv_kw)[None]
+                rel_logits, sinks_v = rel_post(
+                    rel_raw, self.rel_scale, self.rel_proj, q_in, self.sink_w, pos,
+                    cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full,
+                )
+                slab_outs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                if start_pos > 0:
+                    assert cache.prefill_slabs is not None
+                    assert k2slot.host_q8_kv is not None and k2slot.host_q8_sc is not None
+                    slab_sz = cache.prefill_slab
+                    slab_kv_pair, slab_sc_pair = cache.prefill_slabs.ensure(start_pos)
+                    copy_s = cache.prefill_slabs.copy_stream
+                    comp_s = torch.cuda.current_stream(q.device)
+                    ranges = [(s0, min(start_pos, s0 + slab_sz)) for s0 in range(0, start_pos, slab_sz)]
+                    ready_ev = [torch.cuda.Event(), torch.cuda.Event()]
+                    done_ev = [torch.cuda.Event(), torch.cuda.Event()]
+
+                    def _enqueue_slab(buf_i: int, s0: int, s1: int, wait_done: bool) -> None:
+                        slen = s1 - s0
+                        with torch.cuda.device(q.device), torch.cuda.stream(copy_s):
+                            if wait_done:
+                                copy_s.wait_event(done_ev[buf_i])
+                            slab_kv_pair[buf_i][:slen].copy_(k2slot.host_q8_kv[s0:s1], non_blocking=True)
+                            slab_sc_pair[buf_i][:slen].copy_(k2slot.host_q8_sc[s0:s1], non_blocking=True)
+                            ready_ev[buf_i].record(copy_s)
+
+                    # Ensure prior D2H writes landed on host before reading prefix slabs
+                    copy_s.wait_stream(comp_s)
+                    _enqueue_slab(0, ranges[0][0], ranges[0][1], wait_done=False)
+                    for idx_r, (s0, s1) in enumerate(ranges):
+                        bi = idx_r & 1
+                        comp_s.wait_event(ready_ev[bi])
+                        if idx_r + 1 < len(ranges):
+                            nxt_i = (idx_r + 1) & 1
+                            _enqueue_slab(nxt_i, ranges[idx_r + 1][0], ranges[idx_r + 1][1], wait_done=(idx_r >= 1))
+                        slab_outs.append(
+                            prefill_attention_q8_slab_online(
+                                q, slab_kv_pair[bi], slab_sc_pair[bi], rel_logits, pos,
+                                s1 - s0, s0, cfg.rel_extent,
+                            )
+                        )
+                        done_ev[bi].record(comp_s)
+                # Current chunk is already in VRAM!
+                slab_outs.append(
+                    prefill_attention_q8_slab_online(
+                        q, q8_kv_c, q8_sc_c, rel_logits, pos, T, start_pos, cfg.rel_extent,
+                    )
+                )
+                attn = merge_q8_prefill_slabs_cuda(slab_outs, sinks_v)
+        elif cache.slot_family[slot] == "lm":
+            k_buf, k_sc = cache.k_buf[slot], cache.k_sc[slot]
+            v_buf, v_sc = cache.v_buf[slot], cache.v_sc[slot]
+            lm_kw = dict(
+                k_bits=cache.slot_k_bits[slot],
+                v_bits=cache.slot_v_bits[slot],
+                rht_signs=cache.rht_signs,
+                ring=cache.slot_ring[slot],
+                k_host=cache.k_host[slot],
+                k_sc_host=cache.k_sc_host[slot],
+                v_host=cache.v_host[slot],
+                v_sc_host=cache.v_sc_host[slot],
+                vram_cells=cache.vram_cells[slot],
+            )
+            if self.is_sliding:
+                kv_conv_write_lm_(k_raw, v_raw, pk, pv, k_buf, k_sc, v_buf, v_sc, pos,
+                                  cfg.qk_l2_clip_threshold, eps, nkv,
+                                  w_k=self.k_conv, w_v=self.v_conv, **lm_kw)
+            else:
+                kv_conv_write_lm_(k_raw, v_raw, pk, pv, k_buf, k_sc, v_buf, v_sc, pos,
+                                  cfg.qk_l2_clip_threshold, eps, nkv,
+                                  dyn=(k_in, v_in, self.k_dyn, self.v_dyn), **lm_kw)
+            if decode:
+                rel, sinks = self._decode_rel(rel_raw, q_in, sinks, pos, full)
+                tn = tuning_for(q.device)
+                attn = decode_attention_lm(
+                    q[0], k_buf, k_sc, v_buf, v_sc, rel[0], sinks[0], pos, window, cfg.rel_extent,
+                    proj=self.rel_proj, nsplit=tn.attn_nsplit, block_k=tn.attn_block_k, **lm_kw,
+                )[None]
+            else:
+                rel_logits, sinks = rel_post(rel_raw, self.rel_scale, self.rel_proj, q_in, self.sink_w, pos,
+                                             cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
+                L = int(pos[-1].item()) + 1  # prefill: host knows the length
+                attn = prefill_attention_kv_lm(
+                    q, k_buf, k_sc, v_buf, v_sc, rel_logits, sinks, pos, L, window, cfg.rel_extent, **lm_kw,
+                )
         else:
-            rel_logits, sinks = rel_post(rel_raw, self.rel_scale, self.rel_proj, q_in, self.sink_w, pos,
-                                         cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
-            L = int(pos[-1].item()) + 1  # prefill: host knows the length
-            attn = prefill_attention_kv(q, kv, rel_logits, sinks, pos, L, window, cfg.rel_extent, **kv_kw)
+            kv = cache.kv[slot]
+            kv_kw = dict(
+                ring=cache.slot_ring[slot],
+                kv_mode=cache.slot_mode[slot],
+                scales=cache.scales[slot],
+                kv_host=cache.kv_host[slot],
+                scales_host=cache.scales_host[slot],
+                vram_cells=cache.vram_cells[slot],
+            )
+            if self.is_sliding:
+                kv_conv_write_(k_raw, v_raw, pk, pv, kv, pos, cfg.qk_l2_clip_threshold, eps, nkv,
+                               w_k=self.k_conv, w_v=self.v_conv, **kv_kw)
+            else:
+                kv_conv_write_(k_raw, v_raw, pk, pv, kv, pos, cfg.qk_l2_clip_threshold, eps, nkv,
+                               dyn=(k_in, v_in, self.k_dyn, self.v_dyn), **kv_kw)
+
+            if decode:
+                rel, sinks = self._decode_rel(rel_raw, q_in, sinks, pos, full)
+                tn = tuning_for(q.device)
+                attn = decode_attention(q[0], kv, rel[0], sinks[0], pos, window, cfg.rel_extent, proj=self.rel_proj,
+                                        nsplit=tn.attn_nsplit, block_k=tn.attn_block_k, **kv_kw)[None]
+            else:
+                rel_logits, sinks = rel_post(rel_raw, self.rel_scale, self.rel_proj, q_in, self.sink_w, pos,
+                                             cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
+                L = int(pos[-1].item()) + 1  # prefill: host knows the length
+                attn = prefill_attention_kv(q, kv, rel_logits, sinks, pos, L, window, cfg.rel_extent, **kv_kw)
         if T == 1 and self.o_lin.signs_out is not None and _fused_rotations(attn):
             # decode: the gate fused into o_proj's input rotation; the conv and the residual add into its output one
             from .rot_cuda import rotation
@@ -834,9 +1247,21 @@ class PackedDecoderLayer:
 class Inkling2LoopPacked:
     """The packed Inkling-2-Mini text model on one CUDA device."""
 
-    def __init__(self, packed_dir: str | Path, device: str | torch.device = "cuda"):
+    def __init__(
+        self,
+        packed_dir: str | Path,
+        device: str | torch.device = "cuda",
+        *,
+        codec: str = "full",
+        tokenizer: Any | None = None,
+        global_kv_mode: str | None = None,
+    ):
+        from runtime_mlx.inkling_codec import build_latin_codec_mask, resolve_codec
+
         self.packed_dir = Path(packed_dir)
         self.device = torch.device(device)
+        self.global_kv_mode = global_kv_mode
+        self.codec = resolve_codec(codec)
         validate_packed_dir(self.packed_dir)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
@@ -845,6 +1270,16 @@ class Inkling2LoopPacked:
         luts = {k: torch.from_numpy(v).to(dev) for k, v in np.load(self.packed_dir / "luts.npz").items()}
         st = load_file(str(self.packed_dir / "steering.safetensors"), device=str(dev))
 
+        keep_mask: np.ndarray | None = None
+        if self.codec == "latin":
+            tok = tokenizer
+            if tok is None:
+                from transformers import AutoTokenizer
+
+                tok = AutoTokenizer.from_pretrained(str(self.packed_dir), local_files_only=True)
+            order_full = np.asarray(np.load(self.packed_dir / "head_packed.npz")["order"], dtype=np.int64)
+            keep_mask = np.asarray(build_latin_codec_mask(tok, order_full.tolist()), dtype=np.bool_)
+
         self.embed_norm_w = st["model.embed_tokens.embed_norm.weight"].float()
         self.embed = self._build_embedding(luts)
         self.final_in_q = st["model.final_input.query"].float().reshape(1, -1)
@@ -852,8 +1287,9 @@ class Inkling2LoopPacked:
         self.message_in_q = st["model.message_input.query"].float()  # [loop layers, 4, H]
         with torch.cuda.device(dev):
             self.layers = [PackedDecoderLayer(i, cfg, self.packed_dir, luts, st, dev) for i in range(cfg.num_hidden_layers)]
-            self.lm_head = FastPackedLMHead(self.packed_dir, luts, dev, cfg.hidden_size)
-        self.order = torch.from_numpy(np.load(self.packed_dir / "head_packed.npz")["order"].astype(np.int64)).to(dev)
+            self.lm_head = FastPackedLMHead(self.packed_dir, luts, dev, cfg.hidden_size, keep_mask=keep_mask)
+        self.order = self.lm_head.order
+        self._head_keep_mask_np = keep_mask
         self.head_signs = torch.stack(self.lm_head.signs)
         self.head_dense = DenseStageGEMV([_mat_spec(mat) for mat in self.lm_head.mats], cfg.hidden_size,
                                          x_rows=list(range(len(self.lm_head.mats))))
@@ -892,10 +1328,14 @@ class Inkling2LoopPacked:
         global_kv_mode: str | None = None,
         kv_vram_cells: int | None = None,
         prefill_chunk: int = 1024,
+        shared_loop_kv: bool | None = None,
+        global_kv_plan: str | dict | None = None,
     ) -> Inkling2Cache:
         return Inkling2Cache(
             self.cfg, capacity, self.device,
-            global_kv_mode=global_kv_mode, kv_vram_cells=kv_vram_cells, prefill_chunk=prefill_chunk,
+            global_kv_mode=self.global_kv_mode if global_kv_mode is None else global_kv_mode,
+            kv_vram_cells=kv_vram_cells, prefill_chunk=prefill_chunk,
+            shared_loop_kv=shared_loop_kv, global_kv_plan=global_kv_plan,
         )
 
     @torch.no_grad()
@@ -906,6 +1346,24 @@ class Inkling2LoopPacked:
         blocks: list[torch.Tensor] = []
         taps = {}
         visit = 0
+        k2v1_lookahead = cache.uses_two_tier_kv and decode
+
+        def _maybe_k2v1_prefetch(target_phys: int, target_slot: int, h_in: torch.Tensor, b_list: list[torch.Tensor], target_msgs=None) -> None:
+            if not k2v1_lookahead:
+                return
+            k2slot = cache.k2v1_slots[target_slot]
+            if k2slot is None or k2slot.offloaded_prefill or k2slot.kv_len <= k2slot.lru_slots or k2slot.k2_buf is None:
+                return
+            assert cache.prefill_slabs is not None
+            q_ap = self.layers[target_phys].approx_q(h_in, b_list, pos, messages=target_msgs)
+            probs = k2_lookahead_prob_score(q_ap, k2slot.k2_buf, k2slot.k2_sc, k2slot.kv_len, rht_signs=cache.rht_signs)
+            k_sel = min(k2slot.prefetch_topk, k2slot.kv_len)
+            top_idx = torch.topk(probs, k_sel, sorted=False).indices if k_sel < k2slot.kv_len else torch.arange(k2slot.kv_len, device=probs.device)
+            k2slot.start_prefetch(
+                top_idx.detach().cpu().numpy().astype(np.int32),
+                cur_len=k2slot.kv_len,
+                copy_stream=cache.prefill_slabs.copy_stream,
+            )
 
         def run(L, h, blocks, slot, messages=None):
             nonlocal visit
@@ -918,10 +1376,14 @@ class Inkling2LoopPacked:
             return new_h, blocks
 
         for i in range(cfg.loop_start):
+            if k2v1_lookahead and i + 2 < cfg.loop_start and not self.layers[i + 2].is_sliding:
+                _maybe_k2v1_prefetch(i + 2, i + 2, h, blocks)
             h, blocks = run(self.layers[i], h, blocks, i)
         pre_h, pre_blocks = h, list(blocks)
         n_pre = len(pre_blocks)
         for i in range(cfg.loop_start, cfg.loop_end):
+            if k2v1_lookahead and i + 2 < cfg.loop_end and not self.layers[i + 2].is_sliding:
+                _maybe_k2v1_prefetch(i + 2, i + 2, h, blocks)
             h, blocks = run(self.layers[i], h, blocks, i)
         n_loop = cfg.loop_end - cfg.loop_start
         for p in range(1, cfg.loop_passes):
@@ -929,9 +1391,14 @@ class Inkling2LoopPacked:
             h, blocks = pre_h, list(pre_blocks)
             offset = cfg.num_hidden_layers + (p - 1) * n_loop - cfg.loop_start
             for j, i in enumerate(range(cfg.loop_start, cfg.loop_end)):
+                if k2v1_lookahead and i + 2 < cfg.loop_end and not self.layers[i + 2].is_sliding:
+                    t_msgs = block_attn_res_fused(self.message_in_q[j + 2], prev_blocks + [prev_h])
+                    _maybe_k2v1_prefetch(i + 2, i + 2 + offset, h, blocks, target_msgs=t_msgs)
                 msgs = block_attn_res_fused(self.message_in_q[j], prev_blocks + [prev_h])
                 h, blocks = run(self.layers[i], h, blocks, i + offset, msgs)
         for i in range(cfg.loop_end, cfg.num_hidden_layers):
+            if k2v1_lookahead and i + 2 < cfg.num_hidden_layers and not self.layers[i + 2].is_sliding:
+                _maybe_k2v1_prefetch(i + 2, i + 2, h, blocks)
             h, blocks = run(self.layers[i], h, blocks, i)
         h = block_attn_res_fused(self.final_in_q, blocks + [h], self.final_norm_w[None], cfg.rms_norm_eps)[0]
         if visit in tap_visits:
@@ -968,14 +1435,21 @@ class Inkling2LoopPacked:
         """Runs the prompt through the model and the cache. Returns logits of the last token (or all tokens)."""
         ids = torch.as_tensor(ids, device=self.device, dtype=torch.long).reshape(-1)
         outs = []
-        for s in range(0, ids.numel(), chunk):
-            part = ids[s : s + chunk]
-            start = cache.seq_len
-            pos = torch.arange(start, start + part.numel(), device=self.device, dtype=torch.int32)
-            h = self.hidden(part, cache, pos)
-            cache.seq_len += part.numel()
-            cache.pos.fill_(cache.seq_len)
-            outs.append(self.logits(h) if all_logits else (self.logits(h[-1:]) if s + chunk >= ids.numel() else None))
+        offloaded = cache.begin_prefill_offload(int(ids.numel()))
+        try:
+            for s in range(0, ids.numel(), chunk):
+                part = ids[s : s + chunk]
+                start = cache.seq_len
+                pos = torch.arange(start, start + part.numel(), device=self.device, dtype=torch.int32)
+                h = self.hidden(part, cache, pos)
+                cache.seq_len += part.numel()
+                cache.pos.fill_(cache.seq_len)
+                outs.append(self.logits(h) if all_logits else (self.logits(h[-1:]) if s + chunk >= ids.numel() else None))
+        finally:
+            if offloaded:
+                cache.end_prefill_offload()
+            elif cache.uses_two_tier_kv and cache.prefill_slabs is not None:
+                cache.prefill_slabs.release()
         return torch.cat([o for o in outs if o is not None], 0)
 
     @torch.no_grad()
@@ -984,4 +1458,6 @@ class Inkling2LoopPacked:
         hidden state `[1, H]`. Touches only fixed buffers, so it can be captured in a CUDA graph."""
         h = self.hidden(token, cache, cache.pos, decode=True)
         cache.pos.add_(1)
+        if cache.uses_two_tier_kv:
+            cache.seq_len += 1
         return h

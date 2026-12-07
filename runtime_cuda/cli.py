@@ -18,9 +18,27 @@ def _download(args):
 
 
 def _info(args):
+    path = resolve_path(args.model, revision=args.revision)
+    manifest_path = path / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+        if str(manifest.get("format", "")).startswith("turbo4-packed"):
+            print(json.dumps({
+                "path": str(path),
+                "format": manifest.get("format"),
+                "base_model": manifest.get("base_model"),
+                "bits_per_weight": manifest.get("bits_per_weight"),
+                "mtp_drafters": sorted(manifest.get("mtp_drafters", {}).keys()),
+                "default_mtp_cuda": manifest.get("default_mtp_cuda"),
+                "default_mode_cuda": manifest.get("default_mode_cuda"),
+            }, indent=2, sort_keys=True))
+            return 0
+        if str(manifest.get("format", "")).startswith("qwen4-packed"):
+            print(json.dumps({"path": str(path), **manifest}, indent=2, sort_keys=True))
+            return 0
+
     from .inkling.schema import validate_packed_dir
 
-    path = resolve_path(args.model, revision=args.revision)
     print(json.dumps({"path": str(path), "formats": validate_packed_dir(path)}, indent=2, sort_keys=True))
     if args.device:
         import torch
@@ -35,21 +53,50 @@ def benchmark_result(args):
     from . import eos_ids, load_drafter, open_model, stream_tokens
 
     started = time.perf_counter()
-    with open_model(args.model, device=args.device, engine=args.engine, revision=args.revision, drafter=args.drafter) as (model, tokenizer):
+    open_kw = {
+        "device": args.device,
+        "engine": args.engine,
+        "revision": args.revision,
+        "drafter": args.drafter,
+    }
+    if getattr(args, "codec", "full") != "full":
+        open_kw["codec"] = args.codec
+    if getattr(args, "global_kv", None) is not None:
+        open_kw["global_kv"] = args.global_kv
+    if getattr(args, "router_mode", None) is not None:
+        open_kw["router_mode"] = args.router_mode
+    if getattr(args, "ple_ram_mb", 0.0):
+        open_kw["ple_ram_mb"] = args.ple_ram_mb
+    with open_model(args.model, **open_kw) as (model, tokenizer):
         load_seconds = time.perf_counter() - started
         if args.tokens is not None:
             inputs = args.tokens
         else:
-            inputs = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
-                                                   tokenize=False, add_generation_prompt=True,
-                                                   reasoning_effort=args.reasoning_effort)
+            tpl = getattr(tokenizer, "chat_template", "") or ""
+            if "reasoning_effort" in tpl:
+                eff = args.reasoning_effort
+                if eff == "none" and "'off'" in tpl and "'none'" not in tpl:
+                    eff = "off"
+                inputs = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
+                                                       tokenize=False, add_generation_prompt=True,
+                                                       reasoning_effort=eff)
+            else:
+                try:
+                    inputs = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
+                                                           tokenize=False, add_generation_prompt=True,
+                                                           enable_thinking=(args.reasoning_effort != "none"))
+                except TypeError:
+                    inputs = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
+                                                           tokenize=False, add_generation_prompt=True)
             inputs = tokenizer.encode(inputs, add_special_tokens=False)
         context = len(inputs) + args.max_tokens - 1
+        if model.engine == "native":
+            model.warn_native_kv_pressure(context)
         drafter = load_drafter(model, args.drafter, context=context) if args.drafter else None
         stats = {}
         output = list(stream_tokens(model, inputs, max_tokens=args.max_tokens, eos_ids=eos_ids(model, tokenizer),
                                     drafter=drafter, draft_block_size=args.draft_block_size, temperature=args.temperature,
-                                    seed=args.seed, stats_out=stats))
+                                    seed=args.seed, stats_out=stats, prefill_chunk=getattr(args, "prefill_chunk", None)))
         return {**stats, "prompt_tokens": inputs, "generated_tokens": output, "load_seconds": load_seconds,
                 "text": tokenizer.decode(output, skip_special_tokens=True)}
 
@@ -126,6 +173,11 @@ def main(argv=None):
     bench.add_argument("--temperature", type=float, default=0.)
     bench.add_argument("--seed", type=int)
     bench.add_argument("--drafter")
+    bench.add_argument("--codec", choices=("full", "latin"), default="full")
+    bench.add_argument("--global-kv", default=None, help="Qwen4 supports auto, bf16, q8_0, q4_0, host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM), with overrides including fp16, q8_0, k2v1, lm4_3")
+    bench.add_argument("--prefill-chunk", type=int, default=None, help="prompt tokens per chunk (Turbo4 defaults to 256, Qwen4 to 512)")
+    bench.add_argument("--router-mode", default=None, help="router mode for Qwen4 RAM+Flash split packs (stock, balanced, sweetspot, turbo, fast)")
+    bench.add_argument("--ple-ram-mb", type=float, default=0.0, help="optional RAM budget in MB to pin the hottest Qwen4 PLE n-gram buckets (0 = parallel pread only)")
     bench.add_argument("--draft-block-size", type=int, default=2)
     bench.add_argument("--check-telemetry", action="store_true")
     bench.add_argument("--json", type=Path)

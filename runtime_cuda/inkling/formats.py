@@ -166,10 +166,20 @@ def decode_trellis(codes: torch.Tensor, scales: torch.Tensor, lut: torch.Tensor,
 
 
 def lm_indices(codes: torch.Tensor, m: int, n: int, k: int) -> torch.Tensor:
-    """Lloyd-Max indices `[m, n]` (int64) from the flat uint8 code bytes."""
+    """Lloyd-Max indices `[m, n]` (int64) from packed code bytes/words (`k` in 4, 5, 6, 8)."""
+    if k == 5:
+        u = (codes.view(torch.int32).reshape(m, -1).to(torch.int64) & _MASK32)
+        u = torch.cat([u, torch.zeros_like(u[:, :1])], dim=-1)
+        bp = torch.arange(n, device=codes.device, dtype=torch.int64) * 5
+        wi, off = bp >> 5, bp & 31
+        pair = u[:, wi] | (u[:, wi + 1] << 32)
+        return (pair >> off) & 31
     c = codes.reshape(-1).to(torch.int64) & 0xFF
     if k == 8:
         return c.reshape(m, n)
+    if k == 4:
+        idx = torch.stack([c & 15, (c >> 4) & 15], dim=-1)
+        return idx.reshape(m, n)
     assert k == 6, k
     t = c.reshape(-1, 3)
     v = t[:, 0] | (t[:, 1] << 8) | (t[:, 2] << 16)
@@ -194,9 +204,20 @@ def effective_weight(Q: torch.Tensor, signs_in: torch.Tensor, signs_out: torch.T
 
 # ----------------------------------------------------------------------------- NVFP4 (experts)
 
+_NVFP4_TABLES_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
 def nvfp4_tables(device) -> tuple[torch.Tensor, torch.Tensor]:
-    """(e2m1 float32[16], e4m3 float32[256]) on `device`."""
-    return torch.tensor(E2M1, dtype=torch.float32, device=device), torch.from_numpy(e4m3_table_np()).to(device)
+    """(e2m1 float32[16], e4m3 float32[256]) cached on `device` (CUDA-graph safe)."""
+    key = str(torch.device(device))
+    hit = _NVFP4_TABLES_CACHE.get(key)
+    if hit is None:
+        hit = (
+            torch.tensor(E2M1, dtype=torch.float32, device=device),
+            torch.from_numpy(e4m3_table_np()).to(device),
+        )
+        _NVFP4_TABLES_CACHE[key] = hit
+    return hit
 
 
 def decode_nvfp4(codes: torch.Tensor, scales: torch.Tensor, outer: torch.Tensor) -> torch.Tensor:
