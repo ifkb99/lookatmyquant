@@ -230,39 +230,30 @@ def normalize_messages(msgs: Any) -> list[dict]:
 _DIGITS_RE = re.compile(r"\d+")
 _WS_RE = re.compile(r"\s+")
 REPEAT_GUARD_MIN_STREAK = 6
+REPEAT_GUARD_EXACT_STREAK = 3
 REPEAT_GUARD_MAX_RESULT_CHARS = 200
 
 
-def _canon_tool_args(args: Any) -> str:
-    """Canonical argument signature ignoring digits and whitespace (Kintsugi rule 1)."""
+def _exact_tool_args(args: Any) -> str:
     if isinstance(args, str):
         try:
             args = json.loads(args) if args.strip() else {}
         except (ValueError, RecursionError):
             pass
-    raw = json.dumps(args, sort_keys=True, ensure_ascii=False) if isinstance(args, (dict, list)) else str(args)
+    return json.dumps(args, sort_keys=True, ensure_ascii=False) if isinstance(args, (dict, list)) else str(args)
+
+
+def _canon_tool_args(args: Any) -> str:
+    """Canonical argument signature ignoring digits and whitespace (Kintsugi rule 1)."""
+    raw = _exact_tool_args(args)
     return _WS_RE.sub(" ", _DIGITS_RE.sub("", raw)).strip()
 
 
-def apply_repetition_guard(
-    messages: list[dict],
-    *,
-    endpoint: str = "chat",
-    min_streak: int = REPEAT_GUARD_MIN_STREAK,
-    max_result_chars: int = REPEAT_GUARD_MAX_RESULT_CHARS,
-) -> tuple[list[dict], dict | None]:
-    """Detect stuck agent tool loops and append a single transient nudge for this request only.
-
-    Triggers when the last `min_streak` assistant turns each made one call to the same tool with
-    near-identical arguments (ignoring digits) and received short tool results (<= `max_result_chars`).
-    """
-    if len(messages) < 2 * min_streak:
-        return messages, None
-    streak = 0
-    tool_name: str | None = None
-    arg_sig: str | None = None
+def _trailing_single_tool_turns(messages: list[dict], max_turns: int = 12) -> list[tuple[str, str, str, str]]:
+    """Collect trailing `(name, exact_args, canon_args, result_text)` single-tool turns, newest first."""
+    turns: list[tuple[str, str, str, str]] = []
     i = len(messages) - 1
-    while i >= 1:
+    while i >= 1 and len(turns) < max_turns:
         m_tool = messages[i]
         m_asst = messages[i - 1]
         if m_tool.get("role") != "tool" or m_asst.get("role") != "assistant":
@@ -270,21 +261,83 @@ def apply_repetition_guard(
         calls = m_asst.get("tool_calls") or []
         if len(calls) != 1:
             break
-        res_text = str(m_tool.get("content") or "").strip()
-        if len(res_text) > max_result_chars:
-            break
         fn = calls[0].get("function") or {}
         name = str(fn.get("name") or "")
         if not name:
             break
-        sig = _canon_tool_args(fn.get("arguments", {}))
-        if tool_name is None:
-            tool_name, arg_sig = name, sig
-        elif name != tool_name or sig != arg_sig:
+        exact = _exact_tool_args(fn.get("arguments", {}))
+        canon = _WS_RE.sub(" ", _DIGITS_RE.sub("", exact)).strip()
+        res_text = str(m_tool.get("content") or "").strip()
+        turns.append((name, exact, canon, res_text))
+        i -= 2
+    return turns
+
+
+def apply_repetition_guard(
+    messages: list[dict],
+    *,
+    endpoint: str = "chat",
+    min_streak: int = REPEAT_GUARD_MIN_STREAK,
+    exact_streak: int = REPEAT_GUARD_EXACT_STREAK,
+    max_result_chars: int = REPEAT_GUARD_MAX_RESULT_CHARS,
+) -> tuple[list[dict], dict | None]:
+    """Detect stuck agent tool loops and append a single transient nudge for this request only.
+
+    Triggers on any of:
+    1. Exact repeat: the last `exact_streak` (>= 3) turns made the exact same `(tool, args)` call
+       and received the exact same output (any output length — catches repeated file reads/greps).
+    2. Exact 2-step cycle: the last 4 turns alternated `(A, B, A, B)` with identical `(tool, args, output)`.
+    3. Fuzzy short-result loop: the last `min_streak` (>= 6) turns made near-identical calls
+       (ignoring digits) with short results (<= `max_result_chars`).
+    """
+    turns = _trailing_single_tool_turns(messages, max_turns=max(min_streak + 2, 12))
+    if not turns:
+        return messages, None
+
+    # Rule 1: exact (tool, args, result) repeat at any output length
+    top_exact = (turns[0][0], turns[0][1], turns[0][3])
+    n_exact = 0
+    for name, exact, _, res in turns:
+        if (name, exact, res) == top_exact:
+            n_exact += 1
+        else:
+            break
+    if n_exact >= exact_streak:
+        tool_name = turns[0][0]
+        note = (
+            f"STOP: You have executed the exact same {tool_name} call {n_exact} times in a row and received "
+            "the exact same output every time. Do NOT repeat this call — move directly to the next step "
+            "(edit/write code or give your answer)."
+        )
+        info = {"tool": tool_name, "streak": n_exact, "kind": "exact", "endpoint": endpoint}
+        log(f"WARN repetition guard ({endpoint}): {n_exact} exact identical {tool_name!r} calls in a row")
+        return [*messages, {"role": "user", "content": note}], info
+
+    # Rule 2: exact 2-step cycle (A, B, A, B)
+    if len(turns) >= 4:
+        k0 = (turns[0][0], turns[0][1], turns[0][3])
+        k1 = (turns[1][0], turns[1][1], turns[1][3])
+        k2 = (turns[2][0], turns[2][1], turns[2][3])
+        k3 = (turns[3][0], turns[3][1], turns[3][3])
+        if k0 == k2 and k1 == k3 and k0 != k1:
+            t_pair = f"{turns[1][0]}/{turns[0][0]}"
+            note = (
+                f"STOP: You are alternating between the exact same two {t_pair} calls with identical outputs. "
+                "Do NOT repeat either call — proceed directly to the next step or give your answer."
+            )
+            info = {"tool": t_pair, "streak": 4, "kind": "cycle2", "endpoint": endpoint}
+            log(f"WARN repetition guard ({endpoint}): 2-step cycle ({t_pair})")
+            return [*messages, {"role": "user", "content": note}], info
+
+    # Rule 3: fuzzy (digits ignored) short-result streak (original Kintsugi rule)
+    streak = 0
+    tool_name = turns[0][0]
+    arg_sig = turns[0][2]
+    for name, _, canon, res in turns:
+        if len(res) > max_result_chars or name != tool_name or canon != arg_sig:
             break
         streak += 1
-        i -= 2
-    if streak < min_streak or tool_name is None:
+    if streak < min_streak:
         return messages, None
     note = (
         f"You have made nearly the same {tool_name} call {streak} times in a row. "
@@ -311,6 +364,32 @@ def _anthropic_text_blocks(content: Any) -> str:
     return "".join(parts)
 
 
+def _anthropic_system_text(system: Any) -> str:
+    """Extract system text from Anthropic `system` string/blocks, stripping gateway billing headers.
+
+    Claude Code / omp prepend synthetic `x-anthropic-billing-header: ... cch=<per-request-hash>;`
+    blocks that Anthropic's API gateway strips before inference; leaving them in busts KV prefix
+    caching on every single turn.
+    """
+    if isinstance(system, str):
+        lines = [ln for ln in system.splitlines(True) if not ln.lstrip().startswith("x-anthropic-billing-header:")]
+        return "".join(lines)
+    if not isinstance(system, list):
+        return "" if system is None else str(system)
+    parts: list[str] = []
+    for blk in system:
+        if isinstance(blk, str):
+            text = blk
+        elif isinstance(blk, dict) and blk.get("type") == "text":
+            text = str(blk.get("text", ""))
+        else:
+            continue
+        if text.lstrip().startswith("x-anthropic-billing-header:"):
+            continue
+        parts.append(text)
+    return "".join(parts)
+
+
 def anthropic_to_openai(req: dict) -> dict:
     """Translate an Anthropic `/v1/messages` request into an OpenAI-shaped request dict."""
     if not isinstance(req, dict):
@@ -320,7 +399,7 @@ def anthropic_to_openai(req: dict) -> dict:
         raise RequestError(400, "messages must be a non-empty list")
     out_msgs: list[dict[str, Any]] = []
     if req.get("system") is not None:
-        sys_text = _anthropic_text_blocks(req["system"])
+        sys_text = _anthropic_system_text(req["system"])
         if sys_text:
             out_msgs.append({"role": "system", "content": sys_text})
     for m in raw_msgs:
@@ -395,6 +474,10 @@ def anthropic_to_openai(req: dict) -> dict:
         oai["top_p"] = req["top_p"]
     if "top_k" in req:
         oai["top_k"] = req["top_k"]
+    if "min_p" in req:
+        oai["min_p"] = req["min_p"]
+    if "presence_penalty" in req:
+        oai["presence_penalty"] = req["presence_penalty"]
     if "stream" in req:
         oai["stream"] = req["stream"]
     if "cache_prompt" in req:
@@ -1369,7 +1452,8 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self._connections.release()
 
 
-def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback: bool = True, ui: bool = False):
+def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback: bool = True, ui: bool = False,
+                 queue_timeout: float = 0.0):
     """Bind HTTP transport to an engine with `prepare`, `run` and `args.context`.
 
     `ui` serves the chat page at `GET /` and admits that page's same-origin requests.
@@ -1561,10 +1645,13 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             if utility is None and self.headers.get("Origin") and req.get("model", model_id) != model_id:
                 self._error(409, "the served model has changed", "model_changed")
                 return
-            if not generation.acquire(blocking=False):
+            acquired = generation.acquire(timeout=queue_timeout) if queue_timeout > 0 else generation.acquire(blocking=False)
+            if not acquired:
                 self._error(503, "model is busy", "server_overloaded")
                 return
             try:
+                if self._gone():
+                    return
                 if utility is None:
                     self._generate(req, api_kind)
                 else:
@@ -1746,7 +1833,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 },
             })
 
-        def _start_sse(self):
+        def _start_sse(self, keepalive_raw: bytes = b": prefilling\n\n"):
             wlock, started, broken = threading.Lock(), threading.Event(), threading.Event()
 
             def write(raw: bytes) -> None:
@@ -1758,10 +1845,10 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                         broken.set()
                         raise ClientGone()
 
-            def keepalive() -> None:  # SSE comments while a long prompt prefills, so clients don't time out
+            def keepalive() -> None:  # SSE heartbeat while a long prompt prefills, so clients don't time out
                 while not started.wait(10.0):
                     try:
-                        write(b": prefilling\n\n")
+                        write(keepalive_raw)
                     except ClientGone:
                         return
 
@@ -1823,7 +1910,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
 
         def _stream_anthropic(self, req: dict, job: dict) -> None:
             mid = "msg_" + uuid.uuid4().hex[:24]
-            write, started, broken, ka = self._start_sse()
+            write, started, broken, ka = self._start_sse(b'event: ping\ndata: {"type":"ping"}\n\n')
             cur_kind: list[str | None] = [None]
             cur_idx = [-1]
 
@@ -1833,6 +1920,12 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
 
             def close_block() -> None:
                 if cur_kind[0] is not None:
+                    if cur_kind[0] == "thinking":
+                        send_ev("content_block_delta", {
+                            "type": "content_block_delta",
+                            "index": cur_idx[0],
+                            "delta": {"type": "signature_delta", "signature": "lamq"},
+                        })
                     send_ev("content_block_stop", {"type": "content_block_stop", "index": cur_idx[0]})
                     cur_kind[0] = None
 
@@ -1885,6 +1978,9 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 close_block()
                 stop_reason = {"tool_calls": "tool_use", "length": "max_tokens"}.get(finish, "end_turn")
                 cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
+                ptok = int(usage.get("prompt_tokens", 0))
+                otok = int(usage.get("completion_tokens", 0))
+                log(f"messages: prompt={ptok} cached={cached} (+{max(0, ptok - cached)} new) out={otok} stop={stop_reason}")
                 send_ev("message_delta", {
                     "type": "message_delta",
                     "delta": {"stop_reason": stop_reason, "stop_sequence": None},
@@ -2070,6 +2166,8 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
                    help="CUDA only: force the none template setting and block the thinking-channel token")
     p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
+    p.add_argument("--min-p", type=float, default=0.0, help="CUDA min-p probability truncation when a request sets none (0 = off)")
+    p.add_argument("--presence-penalty", type=float, default=0.0, help="CUDA presence penalty on tokens emitted in the current turn (0 = off)")
     p.add_argument("--prompt-cache", type=int, default=0, help="local single-user prompt-prefix snapshots kept (default 0)")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
@@ -2090,6 +2188,8 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
                    help="disable automatic zero-copy shared-prefix KV reuse in batched mode")
     p.add_argument("--no-verify", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-warmup", action="store_true")
+    p.add_argument("--queue-timeout", type=float, default=120.0,
+                   help="seconds a concurrent request waits for the GPU before returning 503 (default 120, 0 = immediate 503)")
     p.add_argument("--ui", action="store_true",
                    help="serve a browser chat page at / and accept that page's same-origin requests")
 
@@ -2103,7 +2203,8 @@ def serve(args: argparse.Namespace) -> int:
     prefill_step = getattr(args, "prefill_step", 512)
     dspark_max_batch = getattr(args, "dspark_max_batch", 4)
     if not (0 <= args.prompt_cache <= 8 and args.context >= 2 and args.max_tokens > 0
-            and 0 <= args.temp <= 2 and 0 <= args.top_p <= 1 and getattr(args, "prompt_cache_gb", 20.0) >= 0
+            and 0 <= args.temp <= 2 and 0 <= args.top_p <= 1 and 0 <= getattr(args, "min_p", 0.0) <= 1
+            and 0 <= getattr(args, "presence_penalty", 0.0) <= 4 and getattr(args, "prompt_cache_gb", 20.0) >= 0
             and 1 <= max_batch <= 128 and prefill_step >= 64 and dspark_max_batch >= 0):
         raise SystemExit("invalid server limits or sampling defaults")
     if args.device == "mlx":
@@ -2123,7 +2224,8 @@ def serve(args: argparse.Namespace) -> int:
         args.prompt_cache_dir = None
     model_id = args.model_id or str(args.model).rstrip("/").split("/")[-1]
     with closing(engine_class(args)) as engine:
-        handler = make_handler(engine, model_id, api_key=api_key, loopback=loopback, ui=args.ui)
+        q_timeout = max(0.0, float(getattr(args, "queue_timeout", 0.0)))
+        handler = make_handler(engine, model_id, api_key=api_key, loopback=loopback, ui=args.ui, queue_timeout=q_timeout)
         max_conns = max(MAX_CONNECTIONS, int(getattr(engine, "max_concurrent", 1)) + 16)
         with BoundedHTTPServer((args.host, args.port), handler, max_connections=max_conns) as srv:
             if not args.no_warmup:

@@ -44,18 +44,31 @@ class _Mat:
     def __call__(self, x16, **kw):
         if "block_expert" not in kw and x16.shape[0] <= GEMV_MAX_ROWS:
             return self.gemv(x16, out=kw.get("out"))
-        if ("block_expert" not in kw and x16.shape[0] >= DEQUANT_MIN_ROWS and self.m * self.n <= DEQUANT_MAX_WEIGHTS
-                and self.codes.dim() <= 3 and (self.codes.dim() < 3 or self.codes.shape[0] == 1) and x16.is_cuda):
-            # prefill: decode the matrix once (float32, row scales applied) and run one cuBLAS float32 matmul; the
-            # fused kernel decodes every weight again for each 16-token block. 2.5-14x faster at 1024 tokens on an
-            # RTX A4500, and closer to float64 (~4e-7 relative against ~1e-5: no float16 split of the activation)
-            from .triton_kernels import packed_dequant
+        if ("block_expert" not in kw and x16.shape[0] >= 16 and x16.is_cuda
+                and self.codes.dim() <= 3 and (self.codes.dim() < 3 or self.codes.shape[0] == 1)):
+            from . import dequant_cuda
+            if dequant_cuda.enabled():
+                import os as _os
+                mm_fn = (dequant_cuda.fast_fp16_mm
+                         if (x16.shape[0] >= 64 and _os.environ.get("LAMQ_STRICT_FP32", "0") != "1")
+                         else dequant_cuda.split_fp16_mm)
+                if self.fmt.startswith("lm") and self.m * self.n <= (1 << 26):
+                    # LM6/LM8 has <= 8 bits of precision -> exact in fp16 + FP16->FP32 Tensor Core cuBLAS
+                    w_f16 = dequant_cuda.dequant_lm_f16(self.codes, self.levels, self.m, self.n, int(self.fmt[2:]))
+                    return mm_fn(x16, w_f16, row_scale=self.scales, out=kw.get("out"))
+                if (not self.fmt.startswith("lm")) and self.m * self.n <= (1 << 26):
+                    # Fast CUDA C trellis dequant -> exact fp16 + FP16->FP32 Tensor Core cuBLAS
+                    w_f16 = dequant_cuda.dequant_trellis_f16(self.codes, self.lut, self.fmt, self.m, self.n)[0]
+                    return mm_fn(x16, w_f16, row_scale=self.scales, out=kw.get("out"))
+            if x16.shape[0] >= DEQUANT_MIN_ROWS and self.m * self.n <= DEQUANT_MAX_WEIGHTS:
+                # Fallback when LAMQ_CUDA_C=0
+                from .triton_kernels import packed_dequant
 
-            w = packed_dequant(self.codes, self.scales, self.fmt, self.m, self.n, lut=self.lut, levels=self.levels)
-            out = kw.get("out")
-            if out is not None:
-                return torch.mm(x16.float(), w.T, out=out)
-            return x16.float() @ w.T
+                w = packed_dequant(self.codes, self.scales, self.fmt, self.m, self.n, lut=self.lut, levels=self.levels)
+                out = kw.get("out")
+                if out is not None:
+                    return torch.mm(x16.float(), w.T, out=out)
+                return x16.float() @ w.T
         return packed_matmul(x16, self.codes, self.scales, self.fmt, self.m, self.n, lut=self.lut, levels=self.levels, **kw)
 
     def gemv(self, x, expert_ids=None, x_div=1, out=None, zero_skipped=True):

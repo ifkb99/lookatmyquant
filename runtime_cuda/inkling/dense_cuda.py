@@ -39,8 +39,8 @@ class DenseStageCUDA:
         r, l = _shape(sum(self.ms), torch.cuda.get_device_properties(mats[0][2].device).multi_processor_count)
         self.n, self.rps, self.lpr = n, rps or r, lpr or l
         rps, lpr = self.rps, self.lpr
-        if minb is None:  # the LM head: 3 blocks an SM (<= 80 registers) measured 3% faster; the small stages gain nothing
-            minb = 3 if sum(self.ms) >= 32768 else 0
+        if minb is None:  # slab_rows uses <= 56 regs -> 4 blocks/SM (67% occupancy, 0 spills) on sm_86
+            minb = 4 if sum(self.ms) >= 32768 else 0
         self.offsets = [sum(self.ms[:i]) for i in range(len(mats))]
         self.total = sum(self.ms)
         rpb = (THREADS // lpr) * rps

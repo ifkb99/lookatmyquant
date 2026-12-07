@@ -43,28 +43,28 @@ __device__ __forceinline__ float h1f(u16 v) { float a; asm("cvt.f32.f16 %0, %1;"
 
 __device__ __forceinline__ float tab1(float v) { return v; }
 __device__ __forceinline__ float tab1(u16 v) { return h1f(v); }
+__device__ __forceinline__ void cp_async_cg_16(void* dst_smem, const void* src_gmem) {
+    unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(dst_smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(src_gmem));
+}
 
-// The block's table and activation into shared memory, every global load issued before any store (a load-then-store
-// loop waits out one L2 round trip an element). The activation is stored transposed (column j of chunk c at
-// s_x[j * nch + c]) so the lanes of a half-warp read consecutive words. (Interleaved copies of the table, one a lane
-// group, to spread the random lookups over more banks measured slower: 2 copies 5%, 8 copies 50%.)
+// Stage table with sm_86 cp.async.cg.shared.global (bypasses register file and L1) and activation transposed
+// (`s_x[j * nch + c]`) with vectorized float4 loads so half-warp lanes read consecutive words bank-conflict free.
 template <int CH, typename TAB>
 __device__ __forceinline__ void stage_inputs(const TAB* __restrict__ tab, int tab16, const float* __restrict__ xs, int n,
         TAB* s_tab, float* s_x) {
     constexpr int TV = (TAB_BYTES / 16 + NTHREADS - 1) / NTHREADS;
     constexpr int XV = (MAX_N / 4 + NTHREADS - 1) / NTHREADS;
     const int nx4 = n / 4, nch = n / CH;
-    uint4 tv[TV];
-    float4 xv[XV];
-    #pragma unroll
-    for (int j = 0; j < TV; j++) { const int i = threadIdx.x + j * NTHREADS; if (i < tab16) tv[j] = __ldg(reinterpret_cast<const uint4*>(tab) + i); }
-    #pragma unroll
-    for (int j = 0; j < XV; j++) { const int i = threadIdx.x + j * NTHREADS; if (i < nx4) xv[j] = __ldg(reinterpret_cast<const float4*>(xs) + i); }
     #pragma unroll
     for (int j = 0; j < TV; j++) {
         const int i = threadIdx.x + j * NTHREADS;
-        if (i < tab16) reinterpret_cast<uint4*>(s_tab)[i] = tv[j];
+        if (i < tab16) cp_async_cg_16(reinterpret_cast<uint4*>(s_tab) + i, reinterpret_cast<const uint4*>(tab) + i);
     }
+    if (tab16 > 0) asm volatile("cp.async.commit_group;\n" ::);
+    float4 xv[XV];
+    #pragma unroll
+    for (int j = 0; j < XV; j++) { const int i = threadIdx.x + j * NTHREADS; if (i < nx4) xv[j] = __ldg(reinterpret_cast<const float4*>(xs) + i); }
     #pragma unroll
     for (int j = 0; j < XV; j++) {
         const int i = threadIdx.x + j * NTHREADS;
@@ -74,11 +74,12 @@ __device__ __forceinline__ void stage_inputs(const TAB* __restrict__ tab, int ta
             for (int q = 0; q < 4; q++) s_x[((4 * i + q) % CH) * nch + (4 * i + q) / CH] = v[q];
         }
     }
+    if (tab16 > 0) asm volatile("cp.async.wait_group 0;\n" ::);
 }
 
-// One slab's rows [r0, r0 + RPS) of expert e times the activation in shared memory. Trellis rows store their column
-// groups from the high end (12-bit states, hashed or not); Lloyd-Max rows (LM) are a plain bitstream of K-bit indices
-// into a float32 level table.
+// One slab's rows [r0, r0 + RPS) of expert e times the activation in shared memory.
+// Loop order: prefetch code words for all RPS rows upfront (DRAM MLP), then stream G activation floats
+// at a time from s_x across all RPS rows (avoids a 32-float register array, keeping <= 56 regs -> 4 CTAs/SM on sm_86).
 template <bool LM, int K, int G, int LOGK, u32 HASH, int CH, int NW, int RPS, int LPR, typename TAB>
 __device__ __forceinline__ void slab_rows(const float* __restrict__ xs, const u32* __restrict__ codes,
         const u16* __restrict__ scales, const TAB* __restrict__ tab, int ntab, float* __restrict__ yrow,
@@ -94,48 +95,63 @@ __device__ __forceinline__ void slab_rows(const float* __restrict__ xs, const u3
     for (int r = 0; r < RPS; r++) acc[r] = 0.f;
     const u32* ebase = codes + e * m * wpr;
     for (int c = hl; c < nch; c += LPR) {
-        float xr[CH];
-        #pragma unroll
-        for (int j = 0; j < CH; j++) xr[j] = s_x[j * nch + c];
         const int wb = LM ? c * (CH * K / 32) : (n - CH * (c + 1)) * K / 32;
+        u32 w[RPS][NW + 1];
         #pragma unroll
         for (int r = 0; r < RPS; r++) {
             const u32* p = ebase + (long long)min(r0 + r, m - 1) * wpr + wb;
-            u32 w[NW + 1];
             #pragma unroll
-            for (int i = 0; i < NW; i++) w[i] = (wb + i < wpr) ? __ldg(p + i) : 0u;
-            w[NW] = 0u;
-            // one fused multiply-add a weight, straight into the row's accumulator (`a += p * x + q * y` compiles to
-            // separate multiplies and adds)
-            float a = acc[r];
-            #pragma unroll
-            for (int gi = 0; gi < CH / G; gi++) {
-                const int bit = LM ? gi * K : (CH - (gi + 1) * G) * K;
-                const u64 two = ((u64)w[bit / 32 + 1] << 32) | w[bit / 32];
-                const u32 st = (u32)(two >> (bit % 32)) & (LM ? (1u << K) - 1u : 4095u);
-                const u32 idx = HASH ? (st * HASH) >> (32 - LOGK) : st;
-                const TAB v = s_tab[idx];
-                if constexpr (G == 1) {
-                    a = fmaf(tab1(v), xr[gi], a);
-                } else if constexpr (G == 2) {
-                    a = fmaf(h2f_lo((u32)v), xr[2 * gi], a);
-                    a = fmaf(h2f_hi((u32)v), xr[2 * gi + 1], a);
-                } else {
-                    const u32 lo = (u32)v, hi = (u32)((u64)v >> 32);
-                    a = fmaf(h2f_lo(lo), xr[4 * gi], a);
-                    a = fmaf(h2f_hi(lo), xr[4 * gi + 1], a);
-                    a = fmaf(h2f_lo(hi), xr[4 * gi + 2], a);
-                    a = fmaf(h2f_hi(hi), xr[4 * gi + 3], a);
+            for (int i = 0; i < NW; i++) w[r][i] = (wb + i < wpr) ? __ldg(p + i) : 0u;
+            w[r][NW] = 0u;
+        }
+        #pragma unroll
+        for (int gi = 0; gi < CH / G; gi++) {
+            const int bit = LM ? gi * K : (CH - (gi + 1) * G) * K;
+            const int wi = bit >> 5;
+            const int sh = bit & 31;
+            if constexpr (G == 1) {
+                const float x0 = s_x[gi * nch + c];
+                #pragma unroll
+                for (int r = 0; r < RPS; r++) {
+                    const u32 st = __funnelshift_r(w[r][wi], w[r][wi + 1], sh) & (LM ? (1u << K) - 1u : 4095u);
+                    const u32 idx = HASH ? (st * HASH) >> (32 - LOGK) : st;
+                    acc[r] = fmaf(tab1(s_tab[idx]), x0, acc[r]);
+                }
+            } else if constexpr (G == 2) {
+                const float x0 = s_x[(2 * gi) * nch + c];
+                const float x1 = s_x[(2 * gi + 1) * nch + c];
+                #pragma unroll
+                for (int r = 0; r < RPS; r++) {
+                    const u32 st = __funnelshift_r(w[r][wi], w[r][wi + 1], sh) & 4095u;
+                    const u32 idx = HASH ? (st * HASH) >> (32 - LOGK) : st;
+                    const u32 v = (u32)s_tab[idx];
+                    acc[r] = fmaf(h2f_lo(v), x0, acc[r]);
+                    acc[r] = fmaf(h2f_hi(v), x1, acc[r]);
+                }
+            } else {
+                const float x0 = s_x[(4 * gi) * nch + c];
+                const float x1 = s_x[(4 * gi + 1) * nch + c];
+                const float x2 = s_x[(4 * gi + 2) * nch + c];
+                const float x3 = s_x[(4 * gi + 3) * nch + c];
+                #pragma unroll
+                for (int r = 0; r < RPS; r++) {
+                    const u32 st = __funnelshift_r(w[r][wi], w[r][wi + 1], sh) & 4095u;
+                    const u32 idx = HASH ? (st * HASH) >> (32 - LOGK) : st;
+                    const u64 v = (u64)s_tab[idx];
+                    const u32 lo = (u32)v, hi = (u32)(v >> 32);
+                    acc[r] = fmaf(h2f_lo(lo), x0, acc[r]);
+                    acc[r] = fmaf(h2f_hi(lo), x1, acc[r]);
+                    acc[r] = fmaf(h2f_lo(hi), x2, acc[r]);
+                    acc[r] = fmaf(h2f_hi(hi), x3, acc[r]);
                 }
             }
-            acc[r] = a;
         }
     }
     #pragma unroll
     for (int r = 0; r < RPS; r++) {
         float s = acc[r];
         #pragma unroll
-        for (int o = LPR / 2; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        for (int o = LPR / 2; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o, LPR);
         if (hl == 0 && r0 + r < m) yrow[r0 + r] = s * h1f(scales[e * m + r0 + r]);
     }
 }
@@ -160,25 +176,36 @@ __device__ __forceinline__ void nvfp4_rows(const float* __restrict__ xs, const u
     #pragma unroll
     for (int r = 0; r < RPS; r++) acc[r] = 0.f;
     for (int c = hl; c < nch; c += LPR) {
-        float xr[16];
-        #pragma unroll
-        for (int j = 0; j < 16; j++) xr[j] = s_x[j * nch + c];
+        uint2 w[RPS];
+        unsigned char bs_idx[RPS];
         #pragma unroll
         for (int r = 0; r < RPS; r++) {
             const long long row = e * m + min(r0 + r, m - 1);
-            const uint2 w = __ldg(reinterpret_cast<const uint2*>(codes + row * wpr) + c);
-            float a = 0.f;
-            #pragma unroll
-            for (int j = 0; j < 8; j++) a += s_e2m1[(w.x >> (4 * j)) & 15u] * xr[j] + s_e2m1[(w.y >> (4 * j)) & 15u] * xr[8 + j];
-            acc[r] += a * s_e4m3[__ldg(bscale + row * nch + c)];
+            w[r] = __ldg(reinterpret_cast<const uint2*>(codes + row * wpr) + c);
+            bs_idx[r] = __ldg(bscale + row * nch + c);
         }
+        float part[RPS];
+        #pragma unroll
+        for (int r = 0; r < RPS; r++) part[r] = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const float x0 = s_x[j * nch + c];
+            const float x1 = s_x[(8 + j) * nch + c];
+            #pragma unroll
+            for (int r = 0; r < RPS; r++) {
+                part[r] = fmaf(s_e2m1[(w[r].x >> (4 * j)) & 15u], x0, part[r]);
+                part[r] = fmaf(s_e2m1[(w[r].y >> (4 * j)) & 15u], x1, part[r]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RPS; r++) acc[r] = fmaf(part[r], s_e4m3[bs_idx[r]], acc[r]);
     }
     const float o = outer[e];
     #pragma unroll
     for (int r = 0; r < RPS; r++) {
         float s = acc[r];
         #pragma unroll
-        for (int d = LPR / 2; d > 0; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
+        for (int d = LPR / 2; d > 0; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d, LPR);
         if (hl == 0 && r0 + r < m) yrow[r0 + r] = s * o;
     }
 }
@@ -193,10 +220,14 @@ class MoESideCUDA:
     """Decode (one slot per token-expert pair) for the slabs of a `gemv.MoESideGEMV`: trellis `slabs` and optional
     `nvfp4` = (codes [E, m, n/2] uint8, block scales [E, m, n/16] uint8, outer [E] float32)."""
 
-    def __init__(self, slabs, slab_of: torch.Tensor, loc_of: torch.Tensor, m: int, n: int, rps: int = 4, lpr: int = 16,
-                 groups: int = 1, nvfp4=None, minb: int = 3):
-        # minb: blocks an SM for __launch_bounds__ (3 caps registers at 80: 2 -> 3 blocks an SM, ~8% faster on an A4500)
+    def __init__(self, slabs, slab_of: torch.Tensor, loc_of: torch.Tensor, m: int, n: int, rps: int = 4, lpr: int | None = None,
+                 groups: int = 1, nvfp4=None, minb: int = 4):
+        # minb=4 caps registers at 64 -> 4 blocks/SM (67% occupancy, 0 spills) on sm_86.
+        # For narrow n<=1152 without rtr4 (nch=36/72), lpr=8 avoids tail-lane underutilization (+10-22% on dn).
         assert len(slabs) <= 4 and (slabs or nvfp4 is not None)
+        if lpr is None:
+            has_rtr4 = any(fmt == "rtr4" for fmt, *_ in slabs)
+            lpr = 8 if (n <= 1152 and not has_rtr4) else 16
         self.m, self.n, self.rps, self.lpr, self._slabs, self._nvfp4 = m, n, rps, lpr, slabs, nvfp4
         assert n % 4 == 0 and n <= 3072, n
         assert m % groups == 0, (m, groups)

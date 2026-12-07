@@ -504,9 +504,34 @@ def test_repetition_guard() -> None:
     assert len(m6) == 13 and len(out6) == 14
     assert out6[-1]["role"] == "user" and "bash" in out6[-1]["content"] and "6 times" in out6[-1]["content"]
 
-    # Long tool result (> 200 chars) -> no trigger
+    # Long tool result (> 200 chars) with digit-varying args -> no trigger (e.g. paging through a file)
     m_long = make_loop(6, result="x" * 201)
     assert apply_repetition_guard(m_long)[1] is None
+
+    # Exact identical (tool, args, result) 3x in a row -> triggers even for long output (>200 chars)
+    m_exact = [{"role": "user", "content": "build node"}]
+    for i in range(3):
+        m_exact.append({
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": f"e{i}", "type": "function", "function": {"name": "bash", "arguments": {"command": "grep foo bar.py"}}}],
+        })
+        m_exact.append({"role": "tool", "tool_call_id": f"e{i}", "content": "match " * 100})
+    out_ex, info_ex = apply_repetition_guard(m_exact, endpoint="messages")
+    assert info_ex == {"tool": "bash", "streak": 3, "kind": "exact", "endpoint": "messages"}
+    assert "STOP:" in out_ex[-1]["content"]
+
+    # Exact 2-step cycle (A, B, A, B) -> triggers
+    m_cyc = [{"role": "user", "content": "build node"}]
+    for i in range(4):
+        cmd = "cat a.py" if i % 2 == 0 else "cat b.py"
+        res = ("A" * 300) if i % 2 == 0 else ("B" * 300)
+        m_cyc.append({
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": f"k{i}", "type": "function", "function": {"name": "bash", "arguments": {"command": cmd}}}],
+        })
+        m_cyc.append({"role": "tool", "tool_call_id": f"k{i}", "content": res})
+    out_cyc, info_cyc = apply_repetition_guard(m_cyc, endpoint="messages")
+    assert info_cyc == {"tool": "bash/bash", "streak": 4, "kind": "cycle2", "endpoint": "messages"}
 
     # Distinct non-digit args -> no trigger
     m_var = make_loop(6, vary_cmd=True)

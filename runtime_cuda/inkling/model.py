@@ -863,13 +863,24 @@ class PackedMoE:
         groups = [(mat, local, n_local, x) for mat, local, n_local in mats]
         if nv is not None:
             groups.append((None, nv[3], nv[0].shape[0], x_raw))
+        from . import dequant_cuda
+        use_cuda_deq = x_raw.is_cuda and dequant_cuda.enabled()
         for mat, local, n_local, xin in groups:
             loc = local[eids]  # [P], -1 where the expert uses another format
             pairs = torch.nonzero(loc >= 0).squeeze(1)
             if pairs.numel() == 0:
                 continue
-            # tokens a block: as many as this expert set averages (up to 64), so each weight tile is decoded once
-            # for that many tokens (16 -> 64 at 1024-token prefill: 1.6x the prefill speed on an RTX A4500)
+            if use_cuda_deq:
+                if mat is None:
+                    dequant_cuda.moe_grouped_mm_cuda(
+                        xin, nv[0], nv[1], "nvfp4", m, n, pairs, loc[pairs], n_local, x_div, y, outer=nv[2],
+                    )
+                else:
+                    dequant_cuda.moe_grouped_mm_cuda(
+                        xin, mat.codes, mat.scales, mat.fmt, m, n, pairs, loc[pairs], n_local, x_div, y, lut=mat.lut,
+                    )
+                continue
+            # Fallback when LAMQ_CUDA_C=0: grouped Triton matmul
             avg = pairs.numel() / max(n_local, 1)
             block_t = 64 if avg >= 48 else 32 if avg >= 24 else 16
             be, bp = group_by_expert(loc[pairs].long(), n_local, block_t)

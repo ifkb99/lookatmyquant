@@ -95,8 +95,9 @@ class Engine:
 
     def _render(self, req, *, generation=False):
         messages = normalize_messages(req.get("messages"))
+        guard_info = None
         if generation and self._repeat_guard_enabled():
-            messages, _ = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
+            messages, guard_info = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
         tools, tool_names = request_tools(req)
         add_generation_prompt = req.get("add_generation_prompt", True)
         if type(add_generation_prompt) is not bool:
@@ -134,13 +135,13 @@ class Engine:
             )
         except Exception as error:
             raise RequestError(400, f"chat template error: {error}") from error
-        return rendered, tool_names, hard_no_thinking, effort
+        return rendered, tool_names, hard_no_thinking, effort, guard_info
 
     def render(self, req):
         return self._render(req)[0]
 
     def prepare(self, req):
-        rendered, tool_names, hard_no_thinking, effort = self._render(req, generation=True)
+        rendered, tool_names, hard_no_thinking, effort, guard_info = self._render(req, generation=True)
         ids = self.tokenize(rendered)
         remaining = self.args.context - len(ids)
         if not ids or remaining < 1:
@@ -155,13 +156,28 @@ class Engine:
             temperature = self.args.temp
         if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
             raise RequestError(400, "Temperature must be in [0, 2]")
+        min_p = req.get("min_p")
+        if min_p is None:
+            min_p = getattr(self.args, "min_p", 0.0)
+        if type(min_p) not in (float, int) or not 0 <= min_p <= 1:
+            raise RequestError(400, "min_p must be in [0, 1]")
+        presence_penalty = req.get("presence_penalty")
+        if presence_penalty is None:
+            presence_penalty = getattr(self.args, "presence_penalty", 0.0)
+        if type(presence_penalty) not in (float, int) or not 0 <= presence_penalty <= 4:
+            raise RequestError(400, "presence_penalty must be in [0, 4]")
+        if guard_info is not None:
+            # One-turn nudge boost so the model escapes repeated-call attractors cleanly.
+            temperature = max(float(temperature), 1.0)
+            presence_penalty = max(float(presence_penalty), 0.15)
         if req.get("top_p", self.args.top_p) not in (None, 1.) or req.get("top_k") not in (None, 0):
-            raise RequestError(400, "CUDA sampling supports temperature and seed")
+            raise RequestError(400, "CUDA sampling supports temperature, min_p, presence_penalty, and seed")
         seed = req.get("seed")
         if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
             raise RequestError(400, "Seed must be a 64-bit integer")
         return {
-            "ids": ids, "max_tokens": min(limit, remaining), "temperature": temperature, "seed": seed,
+            "ids": ids, "max_tokens": min(limit, remaining), "temperature": temperature,
+            "min_p": float(min_p), "presence_penalty": float(presence_penalty), "seed": seed,
             "blocked_token": None if getattr(self, "is_qwen4", False) else (self.ids["thinking"] if hard_no_thinking else None),
             "tool_names": tool_names,
             "effort": effort,
@@ -180,12 +196,15 @@ class Engine:
             max_tokens=job["max_tokens"], eos_ids=self.eos,
             blocked_token=job["blocked_token"], drafter=self.drafter,
             draft_block_size=self.draft_block_size, temperature=job["temperature"],
+            min_p=job.get("min_p", 0.0), presence_penalty=job.get("presence_penalty", 0.0),
+            no_penalty=sorted(self.eos | set(self.ids.values())),
             seed=job["seed"],
         )
         if self.session is not None:
             stream_kw["session"] = self.session
             stream_kw["use_cache"] = self.session_reuse and job.get("use_cache", True)
             stream_kw["stats_out"] = stats
+            stream_kw["check_cancelled"] = gone
         elif self.prompt_cache is not None and job.get("use_cache", True):
             stream_kw["prompt_cache"] = self.prompt_cache
             stream_kw["stats_out"] = stats
@@ -204,6 +223,8 @@ class Engine:
                         emit(*event)
                     if parser.done or count >= job["max_tokens"]:
                         break
+                if gone():
+                    raise ClientGone()
             for event in parser.close():
                 emit(*event)
             if parser.done:

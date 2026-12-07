@@ -1,0 +1,25 @@
+{
+  "providers": {
+    "lamq-local": {
+      "baseUrl": "http://127.0.0.1:8080",
+      "api": "anthropic-messages",
+      "apiKey": "local",
+      "models": [
+        {
+          "id": "ink-2-ablit-LookAtMyQuant-11.2GB",
+          "name": "Inkling-2-Mini Abliterated (LAMQ 11.2GB)",
+          "reasoning": true,
+          "input": ["text"],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 131072,
+          "maxTokens": 8192
+        }
+      ]
+    }
+  }
+}

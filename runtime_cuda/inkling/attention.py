@@ -210,6 +210,18 @@ def decode_attention(
     H, D = q.shape
     H_kv = kv.shape[1]
     n_rep = H // H_kv
+    if (
+        kv_host is None and D == 128 and n_rep <= 4 and kv.stride(-1) == 1
+        and (
+            (kv_mode == "fp16" and kv.dtype == torch.float16)
+            or (kv_mode == "q8_0" and kv.dtype == torch.int8 and scales is not None and scales.dtype == torch.float16 and scales.stride(-1) == 1)
+        )
+    ):
+        from . import attn_cuda
+        if attn_cuda.enabled():
+            return attn_cuda.decode_attention_cuda_fp16(
+                q, kv, rel, sink, pos, window, rel_extent, proj=proj, ring=ring, scales=scales if kv_mode == "q8_0" else None,
+            )
     R = triton.next_power_of_2(n_rep)
     dev = q.device
     mode_id = KV_MODE_IDS[kv_mode]
@@ -256,7 +268,8 @@ def _prefill_flash_attn_kernel(
     T, L, KV_CAP, VRAM_CELLS, scale,
     N_REP: tl.constexpr, D: tl.constexpr, REL_EXT: tl.constexpr, WINDOW: tl.constexpr,
     BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr,
-    RING: tl.constexpr, KV_MODE: tl.constexpr, HAS_HOST: tl.constexpr, PREC: tl.constexpr = "ieee",
+    RING: tl.constexpr, KV_MODE: tl.constexpr, HAS_HOST: tl.constexpr,
+    PREC: tl.constexpr = "ieee", FP16_DOT: tl.constexpr = False,
 ):
     """Tiled O(1)-memory banded FlashAttention-2 with causal/window block skipping, rel-pos bias, and sinks."""
     h = tl.program_id(0)
@@ -271,6 +284,14 @@ def _prefill_flash_attn_kernel(
     q = tl.load(Q + q_offs[:, None] * stride_q_t + h * stride_q_h + d[None, :], mask=q_ok[:, None], other=0.0).to(tl.float32)
     q_pos = tl.load(Q_POS + q_offs, mask=q_ok, other=0).to(tl.int32)
     m_i = tl.load(SINK + q_offs * stride_sink_t + h * stride_sink_h, mask=q_ok, other=0.0).to(tl.float32)
+    if FP16_DOT:
+        LOG2E: tl.constexpr = 1.4426950408889634
+        q_dot = q.to(tl.float16)
+        scale_eff = scale * LOG2E
+        m_i = m_i * LOG2E
+    else:
+        q_dot = q
+        scale_eff = scale
     l_i = tl.where(q_ok, 1.0, 0.0)
     acc = tl.zeros((BLOCK_Q, D), tl.float32)
 
@@ -302,7 +323,10 @@ def _prefill_flash_attn_kernel(
             KV_CAP, VRAM_CELLS,
             D=D, BK=BLOCK_K, RING=RING, KV_MODE=KV_MODE, HAS_HOST=HAS_HOST,
         )
-        s = tl.dot(q, tl.trans(k), input_precision=PREC) * scale  # [BQ, BK]
+        if FP16_DOT:
+            s = tl.dot(q_dot, tl.trans(k.to(tl.float16)), out_dtype=tl.float32) * scale_eff
+        else:
+            s = tl.dot(q_dot, tl.trans(k), input_precision=PREC) * scale_eff  # [BQ, BK]
         dist = q_pos[:, None] - kk[None, :]
         ok = q_ok[:, None] & k_valid[None, :] & (dist >= 0)
         if WINDOW > 0:
@@ -315,25 +339,35 @@ def _prefill_flash_attn_kernel(
                 mask=in_rel,
                 other=0.0,
             ).to(tl.float32)
-            s = s + b
+            if FP16_DOT:
+                s = s + b * 1.4426950408889634
+            else:
+                s = s + b
         s = tl.where(ok, s, float("-inf"))
         m_tile = tl.max(s, axis=1)
         m_new = tl.maximum(m_i, m_tile)
-        alpha = tl.exp(m_i - m_new)
-        p = tl.where(ok, tl.exp(s - m_new[:, None]), 0.0)
-        l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision=PREC)
+        if FP16_DOT:
+            alpha = tl.exp2(m_i - m_new)
+            p = tl.where(ok, tl.exp2(s - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v.to(tl.float16), out_dtype=tl.float32)
+        else:
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(ok, tl.exp(s - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p, v, input_precision=PREC)
         m_i = m_new
 
     out = acc / tl.where(q_ok, l_i, 1.0)[:, None]
     tl.store(OUT + q_offs[:, None] * stride_o_t + h * stride_o_h + d[None, :], out, mask=q_ok[:, None])
 
 
-# BLOCK_Q, BLOCK_K, dot precision, warps. tf32x3 (three TF32 tensor-core products, ~3e-7 relative to the "ieee"
-# float32 FMA path) is 7x faster at 1024 tokens on an RTX A4500 (14.0 -> 1.9 ms a layer); 64-query tiles win from
-# ~4K keys (184 -> 28 ms at 8K); 64 x 64 tiles spill registers. Plain tf32 costs ~3e-4.
-PREFILL_ATTN = [32, 32, "tf32x3", 4]
-PREFILL_ATTN_LONG_Q = (4096, 64)  # from this many keys, BLOCK_Q
+# BLOCK_Q, BLOCK_K, dot precision, warps. Native FP16 Tensor Core dots (FP32 accum, exp2) run at ~2x TF32
+# and ~8-10x tf32x3 on RTX A4500 (sm_86) with 11-bit mantissa (higher than TF32's 10-bit). Override via
+# LAMQ_PREFILL_ATTN_PREC=tf32x3|tf32|fp16|ieee.
+import os as _os
+PREFILL_ATTN = [64, 64, _os.environ.get("LAMQ_PREFILL_ATTN_PREC", "fp16"), 4]
+PREFILL_ATTN_LONG_Q = (4096, 64)
 
 
 def prefill_attention_kv(
@@ -371,8 +405,19 @@ def prefill_attention_kv(
     qpos_i32 = q_pos.to(torch.int32).contiguous()
     out = torch.empty(T, H, D, dtype=torch.float32, device=q.device)
     with torch.cuda.device(q.device):
+        env_prec = _os.environ.get("LAMQ_PREFILL_ATTN_PREC")
+        if precision is None:
+            if env_prec:
+                precision = env_prec
+            elif T < 16:
+                precision = "tf32x3"
+            else:
+                precision = PREFILL_ATTN[2]
+        fp16_dot = precision == "fp16"
         if block_q is None:
-            block_q = PREFILL_ATTN_LONG_Q[1] if L >= PREFILL_ATTN_LONG_Q[0] else PREFILL_ATTN[0]
+            block_q = 64 if fp16_dot else (PREFILL_ATTN_LONG_Q[1] if L >= PREFILL_ATTN_LONG_Q[0] else 32)
+        if block_k is None:
+            block_k = 64 if fp16_dot else 32
         grid = (H, triton.cdiv(T, block_q))
         _prefill_flash_attn_kernel[grid](
             qf, kv, sc, hkv, hsc, relf, sinkf, qpos_i32, out,
@@ -386,9 +431,10 @@ def prefill_attention_kv(
             out.stride(0), out.stride(1),
             T, int(L), kv_cap, v_cells, 1.0 / math.sqrt(D),
             N_REP=n_rep, D=D, REL_EXT=rel_extent, WINDOW=window,
-            BLOCK_Q=block_q or PREFILL_ATTN[0], BLOCK_K=block_k or PREFILL_ATTN[1],
-            RING=ring, KV_MODE=mode_id, HAS_HOST=has_host, PREC=precision or PREFILL_ATTN[2],
-            num_warps=num_warps or PREFILL_ATTN[3], num_stages=1,
+            BLOCK_Q=block_q, BLOCK_K=block_k,
+            RING=ring, KV_MODE=mode_id, HAS_HOST=has_host,
+            PREC="ieee" if fp16_dot else precision, FP16_DOT=fp16_dot,
+            num_warps=num_warps or PREFILL_ATTN[3], num_stages=2 if (fp16_dot and not has_host) else 1,
         )
     return out
 

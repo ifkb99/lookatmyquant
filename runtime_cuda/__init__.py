@@ -230,13 +230,14 @@ def _native_tokens(model, ids, limit, eos, blocked, drafter, block, temperature,
 
 
 def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, prompt_cache=None, session=None,
-                   use_cache=True):
+                   use_cache=True, check_cancelled=None, min_p=0., presence_penalty=0., no_penalty=()):
     from .inkling.generate import stream_serial
 
     if session is not None:
         blocked_ids = () if blocked is None else (blocked,)
         tokens = session.stream(ids, max_tokens=limit, eos_ids=eos, blocked=blocked_ids, temperature=temperature,
-                                seed=seed, use_cache=use_cache, stats_out=stats)
+                                seed=seed, min_p=min_p, presence_penalty=presence_penalty, no_penalty=no_penalty,
+                                use_cache=use_cache, stats_out=stats, check_cancelled=check_cancelled)
         try:
             yield from tokens
         finally:
@@ -299,7 +300,7 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
 
 def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, drafter=None, draft_block_size=2,
                   temperature=0., seed=None, stats_out=None, prompt_cache=None, prefill_chunk=None, session=None,
-                  use_cache=True):
+                  use_cache=True, check_cancelled=None, min_p=0., presence_penalty=0., no_penalty=()):
     """Yield generated token IDs, including EOS when generated."""
     if model.target is None:
         raise RuntimeError("The CUDA model is closed")
@@ -351,7 +352,9 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
                                 temperature, seed, stats)
     else:
         tokens = _triton_tokens(model, ids, max_tokens, eos, blocked_token, temperature, seed, stats,
-                                prompt_cache=prompt_cache, session=session, use_cache=use_cache)
+                                prompt_cache=prompt_cache, session=session, use_cache=use_cache,
+                                check_cancelled=check_cancelled, min_p=min_p,
+                                presence_penalty=presence_penalty, no_penalty=no_penalty)
     start = time.perf_counter()
     first = last = None
     count = 0

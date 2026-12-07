@@ -75,6 +75,12 @@ class SampledDecodeGraph:
         self.step = torch.zeros(1, dtype=torch.long, device=dev)
         self.draws = torch.zeros(max_steps + 1, device=dev)
         self.temp = torch.ones(1, device=dev)
+        self.min_p = torch.zeros(1, device=dev)
+        self.presence_penalty = torch.zeros(1, device=dev)
+        vocab = int(model.order.numel())
+        self.seen = torch.zeros(1, vocab, dtype=torch.float32, device=dev)
+        self.pen_mask = torch.ones(1, vocab, dtype=torch.float32, device=dev)
+        self._no_penalty_key: frozenset[int] = frozenset()
         if cache.uses_two_tier_kv:
             # Two-tier K2V1 uses dynamic host LRU + async copy_stream prefetch, so run eagerly (as GreedyDecodeGraph).
             self.graph: torch.cuda.CUDAGraph | None = None
@@ -90,6 +96,7 @@ class SampledDecodeGraph:
                     self._sample(model.logits(model.decode_step(self.tok, scratch)))
             torch.cuda.current_stream().wait_stream(st)
             del scratch
+            self.seen.zero_()
             self.graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(self.graph):
                 nxt = self._sample(model.logits(model.decode_step(self.tok, cache)))
@@ -99,13 +106,23 @@ class SampledDecodeGraph:
 
     def _sample(self, logits: torch.Tensor) -> torch.Tensor:
         lg = logits.float()
+        seen = getattr(self, "seen", None)
+        if seen is not None:
+            lg = lg - (seen * self.pen_mask) * self.presence_penalty
         if self.ban is not None:
             lg = lg.index_fill(-1, self.ban, float("-inf"))
-        w = _cdf(lg.sub(lg.amax(dim=1, keepdim=True)).div_(self.temp).exp_())
+        w = lg.sub(lg.amax(dim=1, keepdim=True)).div_(self.temp).exp_()
+        min_p = getattr(self, "min_p", None)
+        if min_p is not None:
+            w = torch.where((w >= min_p) | (~w.isfinite()), w, torch.zeros_like(w))
+        w = _cdf(w)
         total = w[:, -1]
         thr = torch.minimum(self.draws.index_select(0, self.step) * total, torch.nextafter(total, torch.zeros_like(total)))
         pick = torch.searchsorted(w, thr[:, None], right=True).flatten().clamp_(max=w.shape[1] - 1)
-        return torch.where(total.isfinite(), pick, -1)
+        out = torch.where(total.isfinite(), pick, -1)
+        if seen is not None:
+            seen.scatter_(1, out.clamp(min=0).view(1, 1), 1.0)
+        return out
 
     def replay(self):
         if self.graph is not None:
@@ -151,7 +168,7 @@ class _Checkpoint:
 
 class CudaSession:
     def __init__(self, model: Inkling2LoopPacked, capacity: int, *, prompt_cache: Any = None, sync_every: int = 8,
-                 checkpoints: int = 3):
+                 checkpoints: int = 5):
         self.model, self.sync_every, self.prompt_cache = model, int(sync_every), prompt_cache
         cap = ((int(capacity) + self.sync_every + 255) // 256) * 256
         self.cache = model.make_cache(cap)
@@ -278,7 +295,9 @@ class CudaSession:
 
     def stream(self, prompt_ids: Sequence[int], *, max_tokens: int, eos_ids: Sequence[int] = (),
                blocked: Sequence[int] = (), temperature: float = 0., seed: int | None = None,
-               use_cache: bool = True, stats_out: dict | None = None) -> Iterator[int]:
+               min_p: float = 0., presence_penalty: float = 0., no_penalty: Sequence[int] = (),
+               use_cache: bool = True, stats_out: dict | None = None,
+               check_cancelled: Any = None) -> Iterator[int]:
         """Yield generated token ids (the first from the prompt's last token). Stop reading at any point: the
         tokens read so far, except the last, become rows a later request can extend."""
         ids = [int(t) for t in prompt_ids]
@@ -305,10 +324,41 @@ class CudaSession:
         self._pending = None
         try:
             with torch.cuda.device(dev):  # Triton and NVRTC launch on the current device's stream
+                prev_len = len(self.rows)
+                prev_common = _common_prefix(self.rows, ids) if prev_len else 0
+                prev_ckpts = [c.n for c in self.ckpts]
                 reused = self._resume(ids, use_cache)
+                if use_cache and prev_len >= 1024 and reused == 0:
+                    import sys
+                    print(
+                        f"[cuda-session] cache miss: prompt={len(ids)} prev_rows={prev_len} "
+                        f"common_prefix={prev_common} ckpts={prev_ckpts}",
+                        file=sys.stderr, flush=True,
+                    )
                 stats.update(prompt_tokens=len(ids), prompt_cached_tokens=reused)
                 if reused < len(ids) - 1:
-                    self.model.prefill(ids[reused:-1], self.cache)
+                    # Prefill in chunks so client disconnects abort within ~1s instead of burning GPU for 20s+.
+                    # For large initial prefills, also checkpoint 1024 tokens before the end.
+                    split_pt = (len(ids) - 1) - 1024
+                    want_split = use_cache and reused == 0 and split_pt >= 2048
+                    chunk_sz = 1024
+                    pos_i = reused
+                    end_i = len(ids) - 1
+                    while pos_i < end_i:
+                        if check_cancelled is not None and check_cancelled():
+                            clean = False
+                            return
+                        nxt = min(pos_i + chunk_sz, end_i)
+                        if want_split and pos_i < split_pt < nxt:
+                            nxt = split_pt
+                        self.model.prefill(ids[pos_i:nxt], self.cache)
+                        pos_i = nxt
+                        if want_split and pos_i == split_pt:
+                            self._checkpoint(split_pt)
+                            want_split = False
+                    if check_cancelled is not None and check_cancelled():
+                        clean = False
+                        return
                 self.rows = ids[:-1]
                 if use_cache:
                     self._checkpoint(len(ids) - 1)
@@ -320,6 +370,16 @@ class CudaSession:
                     generator.seed() if seed is None else generator.manual_seed(seed)
                     g.draws[:max_tokens].copy_(torch.rand(max_tokens, generator=generator, device=dev))
                     g.temp.fill_(float(temperature))
+                    g.min_p.fill_(float(min_p))
+                    g.presence_penalty.fill_(float(presence_penalty))
+                    g.seen.zero_()
+                    np_key = frozenset(int(t) for t in no_penalty)
+                    if np_key != g._no_penalty_key:
+                        g.pen_mask.fill_(1.0)
+                        if np_key:
+                            idx = torch.tensor(sorted(np_key), dtype=torch.long, device=dev)
+                            g.pen_mask.index_fill_(1, idx, 0.0)
+                        g._no_penalty_key = np_key
                 g.tok.fill_(ids[-1])
                 g.step.zero_()
             last_in = ids[-1]

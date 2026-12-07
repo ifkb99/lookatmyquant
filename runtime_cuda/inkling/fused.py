@@ -130,6 +130,14 @@ def message_gates_fused(h: torch.Tensor, msg: torch.Tensor, dw: torch.Tensor, fw
     Gn, T, H = h.shape
     R = dw.shape[1]
     h, msg = h.float().contiguous(), msg.float().contiguous()
+    if T >= 8:
+        # Prefill: cuBLAS bmm reads dw/fw/mw once across all T tokens instead of T times (~25x faster at T=512).
+        hn = (h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + 1e-6)).to(dw.dtype)
+        mn = (msg * torch.rsqrt(msg.pow(2).mean(-1, keepdim=True) + 1e-6)).to(dw.dtype)
+        g = torch.bmm(torch.cat((hn, mn), dim=-1), dw.transpose(1, 2)).float()
+        f = torch.bmm(g, fw.transpose(1, 2))
+        m = torch.bmm(g, mw.transpose(1, 2))
+        return (1.0 - torch.tanh(f)) * h + torch.tanh(m) * msg
     g = torch.empty(Gn, T, R, dtype=torch.float32, device=h.device)
     out = torch.empty_like(h)
     RB, BHC = 2, 16  # 4x more programs than (8, 64): 8.4 -> 6.3 / 9.2 -> 8.2 us (3 gates), 7.4 -> 4.3 / 6.5 -> 4.0 us (1) on an A4500

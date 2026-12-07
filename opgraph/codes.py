@@ -154,6 +154,10 @@ def viterbi(X: torch.Tensor, values: torch.Tensor, L: int, k: int, chunk: int | 
     state before the first entry is given, and the first entry costs k bits too. Returns the states, (rows, T)."""
     # States s = r·2^k + b with the same r = s >> k share their predecessors r + h·2^(L−k), h < 2^k, so one minimum over
     # the cost viewed as (2^k, 2^(L−k)) serves 2^k states at once.
+    if L == 12 and 1 <= k <= 4 and (DEVICE == "cuda" or X.is_cuda) and torch.cuda.is_available():
+        from . import viterbi_cuda
+        if viterbi_cuda.enabled():
+            return viterbi_cuda.viterbi_cuda(X, values, L, k, g=1, hash_mult=0, start=start, chunk=chunk or 4096)
     nb, R = 1 << k, 1 << (L - k)
     chunk = chunk or (4096 if DEVICE == "cuda" else 512)  # rows per pass: the back-pointers are T × chunk × 2^(L−k) bytes
     C = values.to(DEVICE, torch.float32)
